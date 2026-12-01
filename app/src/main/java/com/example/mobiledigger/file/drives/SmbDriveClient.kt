@@ -20,8 +20,9 @@ import java.util.concurrent.TimeUnit
  * SMB 2/3 via smbj. One connection + session per client, reopened if the server drops it.
  * Uses BouncyCastle's lightweight API (BCSecurityProvider): Android's built-in crypto has no MD4,
  * which NTLM needs.
+ * [root] = folder inside the share that every path is relative to ("" = the whole share).
  */
-class SmbDriveClient(private val drive: NetworkDrive) : DriveClient {
+class SmbDriveClient(private val drive: NetworkDrive, private val root: String = "") : DriveClient {
     private val host = drive.address.trim().removePrefix("smb://").substringBefore('/').substringBefore(':')
     private val port = drive.address.trim().removePrefix("smb://").substringBefore('/')
         .substringAfter(':', "").toIntOrNull() ?: SMBClient.DEFAULT_PORT
@@ -43,6 +44,7 @@ class SmbDriveClient(private val drive: NetworkDrive) : DriveClient {
                 .withSecurityProvider(BCSecurityProvider())
                 .withTimeout(20, TimeUnit.SECONDS)
                 .withSoTimeout(30, TimeUnit.SECONDS)
+                .withSocketFactory(TimeoutSocketFactory(6_000))
                 .build()
             val c = SMBClient(config).also { client = it }
             val conn = c.connect(host, port).also { connection = it }
@@ -59,23 +61,11 @@ class SmbDriveClient(private val drive: NetworkDrive) : DriveClient {
             closeQuietly(); throw e
         } catch (e: Exception) {
             closeQuietly()
-            val msg = (e.message ?: "").lowercase()
-            throw DriveException(
-                when {
-                    e is java.net.UnknownHostException -> "Can't find \"$host\". Try its IP address."
-                    e is java.net.ConnectException || "connect" in msg && "refused" in msg ->
-                        "Nothing answered at $host. Is file sharing (SMB) turned on?"
-                    "logon_failure" in msg || "status_logon" in msg -> "Wrong username or password"
-                    "bad_network_name" in msg -> "No share called \"$shareName\" on $host"
-                    "access_denied" in msg -> "Access denied. Check the username and share permissions."
-                    "timeout" in msg || e is java.net.SocketTimeoutException -> "$host took too long to answer"
-                    else -> e.message ?: e.javaClass.simpleName
-                }, e
-            )
+            throw SmbErrors.explain(e, host, shareName)
         }
     }
 
-    private fun smbPath(path: String) = path.trim('/').replace('/', '\\')
+    private fun smbPath(path: String) = joinPath(root, path).trim('/').replace('/', '\\')
 
     private fun <T> retrying(block: (DiskShare) -> T): T = try {
         block(share())
@@ -154,6 +144,30 @@ class SmbDriveClient(private val drive: NetworkDrive) : DriveClient {
         runCatching { connection?.close() }
         runCatching { client?.close() }
         share = null; session = null; connection = null; client = null
+    }
+}
+
+internal object SmbErrors {
+    /** Turns an smbj / socket failure into something a person can act on. */
+    fun explain(e: Exception, host: String, share: String): DriveException {
+        if (e is DriveException) return e
+        val chain = generateSequence<Throwable>(e) { it.cause }.take(6).toList()
+        val msg = chain.joinToString(" ") { it.message ?: "" }.lowercase()
+        return when {
+            chain.any { it is java.net.UnknownHostException } -> DriveUnreachableException("Can't find \"$host\" on this Wi-Fi.", e)
+            chain.any { it is java.net.ConnectException || it is java.net.NoRouteToHostException } ->
+                DriveUnreachableException("Nothing answered at $host. It may be off, on another Wi-Fi, or its address changed.", e)
+            "logon_failure" in msg -> DriveAuthException("Wrong username or password", e)
+            "account_disabled" in msg || "account_restriction" in msg || "logon_type" in msg || "password_expired" in msg ->
+                DriveAuthException("$host doesn't allow this account. Use another username.", e)
+            "bad_network_name" in msg -> DriveException("No share called \"$share\" on $host", e)
+            "access_denied" in msg -> DriveAuthException("Access denied. Check the username and share permissions.", e)
+            chain.any { it is java.net.SocketException } && Regex("host is down|unreach|no route").containsMatchIn(msg) ->
+                DriveUnreachableException("Nothing answered at $host. It may be off, on another Wi-Fi, or its address changed.", e)
+            "timeout" in msg || chain.any { it is java.net.SocketTimeoutException || it is java.util.concurrent.TimeoutException } ->
+                DriveUnreachableException("$host took too long to answer", e)
+            else -> DriveException(e.message ?: e.javaClass.simpleName, e)
+        }
     }
 }
 

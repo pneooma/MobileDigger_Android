@@ -578,8 +578,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
     val playedButNotActioned: StateFlow<Set<Uri>> = _playedButNotActioned.asStateFlow()
     
     init {
-        // Plain-language notes from network-drive actions (e.g. a delete the drive refused)
-        fileManager.onDriveNotice = { msg -> _errorMessage.value = msg }
         // Settings → History shows where each sorted track came from, in readable form
         com.example.mobiledigger.util.SortHistory.describeLocation = { uri ->
             com.example.mobiledigger.ui.components.folderLocation(uri, _drives.value)?.let { loc ->
@@ -2186,7 +2184,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
         val dirs: List<com.example.mobiledigger.file.drives.RemoteEntry> = emptyList(),
         val audioCount: Int = 0,
         val loading: Boolean = false,
-        val error: String? = null
+        val error: String? = null,
+        /** The drive wants a (different) password. */
+        val needsLogin: Boolean = false,
+        /** Nothing answered at the saved address. */
+        val unreachable: Boolean = false
     )
     private val _driveBrowse = MutableStateFlow(DriveBrowseState())
     val driveBrowse: StateFlow<DriveBrowseState> = _driveBrowse.asStateFlow()
@@ -2251,9 +2253,38 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
             if (!inUse) releaseUsbAccess(usb.address)
         }
         driveStore.delete(id)
+        com.example.mobiledigger.file.drives.PendingRejects.forgetDrive(id)
+        loadRejectedFiles()
         com.example.mobiledigger.file.drives.DriveProxy.invalidate(id)
         refreshDrives()
         if (wasActive) dropNetworkFiles()
+    }
+
+    /** Folder shares of a computer (SMB). Empty user = guest. */
+    suspend fun listShares(address: String, user: String, password: String, domain: String = ""): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            runCatching { com.example.mobiledigger.file.drives.SmbShares.list(address, user, password, domain) }
+        }
+
+    /**
+     * For a drive moved to another machine: checks the server, resets a missing
+     * saved folder, and finds the library in the write share. Second = what's wrong with that share, if anything.
+     */
+    suspend fun verifyServer(drive: com.example.mobiledigger.file.drives.NetworkDrive):
+        Pair<com.example.mobiledigger.file.drives.NetworkDrive, String?> = withContext(Dispatchers.IO) {
+        val client = com.example.mobiledigger.file.drives.DriveClients.create(drive.copy(writeShare = ""))
+        try { client.list("") } finally { runCatching { client.close() } }
+        // The saved folder may not exist on the new machine.
+        val checked = if (drive.folder.isBlank()) drive else {
+            val c = com.example.mobiledigger.file.drives.DriveClients.create(drive.copy(writeShare = ""))
+            try { c.list(drive.folder); drive } catch (_: Exception) { drive.copy(folder = "") } finally { runCatching { c.close() } }
+        }
+        if (drive.writeShare.isBlank()) return@withContext checked to null
+        // Remember exactly where the library is in the share, so it isn't searched for every time.
+        val w = com.example.mobiledigger.file.drives.MobileDiggerServerClient(checked)
+        try { checked.copy(writeShare = w.writeLocation()) to null }
+        catch (e: Exception) { checked to "The server works, but write access failed: ${e.message}" }
+        finally { runCatching { w.close() } }
     }
 
     /** Tries to list the drive's top folder. Returns null on success, or a readable error. */
@@ -2264,32 +2295,29 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
                 client.list("")
                 if (drive.type == com.example.mobiledigger.file.drives.DriveType.MOBILEDIGGER && drive.writeShare.isNotBlank()) {
                     // Check the SMB share used for writing, too
-                    val host = runCatching { java.net.URI(if ("://" in drive.address) drive.address else "http://${drive.address}").host }.getOrNull()
-                        ?: drive.address.substringBefore(':')
-                    val smb = com.example.mobiledigger.file.drives.SmbDriveClient(
-                        drive.copy(type = com.example.mobiledigger.file.drives.DriveType.SMB, address = host,
-                            share = drive.writeShare, username = drive.writeUser, password = drive.writePassword)
-                    )
-                    try { smb.list("") } catch (e: Exception) {
+                    try { (client as com.example.mobiledigger.file.drives.MobileDiggerServerClient).writeLocation() } catch (e: Exception) {
                         return@withContext "The server works, but write access failed: ${e.message}"
-                    } finally { runCatching { smb.close() } }
+                    }
                 }
                 null
             } catch (e: Exception) { e.message ?: "Couldn't connect" }
             finally { runCatching { client.close() } }
         }
 
+    private var driveBrowseJob: kotlinx.coroutines.Job? = null
     private var browseClient: Pair<com.example.mobiledigger.file.drives.NetworkDrive, com.example.mobiledigger.file.drives.DriveClient>? = null
 
     /** One folder level of [drive] for the folder picker. */
     fun browseDrive(drive: com.example.mobiledigger.file.drives.NetworkDrive, path: String) {
-        _driveBrowse.value = _driveBrowse.value.copy(driveId = drive.id, loading = true, error = null)
-        viewModelScope.launch(Dispatchers.IO) {
+        // The path must be this request's: "Try again" reuses it.
+        _driveBrowse.value = DriveBrowseState(driveId = drive.id, path = path.trim('/'), loading = true)
+        driveBrowseJob?.cancel()
+        driveBrowseJob = viewModelScope.launch(Dispatchers.IO) {
             val client = browseClient?.takeIf { it.first == drive }?.second ?: run {
                 browseClient?.second?.let { runCatching { it.close() } }
                 com.example.mobiledigger.file.drives.DriveClients.create(drive).also { browseClient = drive to it }
             }
-            _driveBrowse.value = try {
+            val result = try {
                 val entries = client.list(path)
                 DriveBrowseState(
                     driveId = drive.id,
@@ -2299,8 +2327,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
                 )
             } catch (e: Exception) {
                 runCatching { client.close() }; browseClient = null
-                _driveBrowse.value.copy(loading = false, error = e.message ?: "Couldn't open this folder")
+                DriveBrowseState(
+                    driveId = drive.id, path = path.trim('/'), error = e.message ?: "Couldn't open this folder",
+                    needsLogin = e is com.example.mobiledigger.file.drives.DriveAuthException,
+                    unreachable = e is com.example.mobiledigger.file.drives.DriveUnreachableException
+                )
             }
+            if (isActive) _driveBrowse.value = result // a slow dead drive must not overwrite a newer page
         }
     }
 
@@ -2538,31 +2571,38 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
             
             try {
                 // Get the list of rejected files first to track progress
-                val rejectedFiles = _rejectedFiles.value
-                val totalFiles = rejectedFiles.size
-                
-                if (totalFiles == 0) {
+                val onDrives = com.example.mobiledigger.file.drives.PendingRejects.all()
+                val rejected = _rejectedFiles.value
+                val phoneTotal = rejected.count { !com.example.mobiledigger.file.drives.DriveProxy.isDriveUri(it.uri) }
+                val total = phoneTotal + onDrives.size
+                if (total == 0) {
                     _errorMessage.value = "No rejected files to delete"
-                    _isDeletingFiles.value = false
                     return@launch
                 }
-                
-                CrashLogger.log("MusicViewModel", "Starting deletion of $totalFiles rejected files")
-                
-                // Use the enhanced delete function with progress callback
-                val success = fileManager.deleteRejectedFilesWithProgress { deletedCount ->
-                    val progress = deletedCount.toFloat() / totalFiles
-                    _deletionProgress.value = progress
+                CrashLogger.log("MusicViewModel", "Deleting rejected: $phoneTotal on the phone, ${onDrives.size} on drives")
+                if (_currentPlayingFile.value?.uri?.let { u -> rejected.any { it.uri == u } } == true) stopPlayback()
+
+                var phoneDeleted = 0
+                val phoneOk = phoneTotal == 0 || fileManager.deleteRejectedFilesWithProgress { n ->
+                    phoneDeleted = n
+                    _deletionProgress.value = (n.toFloat() / total).coerceAtMost(0.99f)
                 }
-                
-                if (success) {
-                    _deletionProgress.value = 1f
-                    _rejectedFiles.value = emptyList() // Clear the rejected files list
-                    _errorMessage.value = "All rejected files deleted successfully"
-                    loadRejectedFiles() // Refresh the list
-                } else {
-                    _errorMessage.value = "Failed to delete rejected files"
+                val report = fileManager.deletePendingRejects(onDrives) { n ->
+                    _deletionProgress.value = ((phoneTotal + n).toFloat() / total).coerceAtMost(0.99f)
                 }
+                val parts = listOfNotNull(
+                    phoneDeleted.takeIf { it > 0 }?.let { "$it from the phone" }
+                ) + report.deletedPerDrive.map { (name, n) -> "$n from $name" }
+                val phoneFailed = if (phoneOk) (phoneTotal - phoneDeleted).coerceAtLeast(0) else phoneTotal
+                val failed = phoneFailed + report.failed.size
+                // Only a full success shows the "all deleted" banner
+                _deletionProgress.value = if (failed == 0) 1f else 0f
+                _errorMessage.value = listOfNotNull(
+                    if (parts.isNotEmpty()) "Deleted " + parts.joinToString(", ") + "." else if (failed == 0) "Those files were already gone." else null,
+                    if (failed > 0) "$failed couldn't be deleted and stay${if (failed == 1) "s" else ""} in Rejected" +
+                        (report.failed.firstOrNull()?.let { " (${it.first}: ${it.second})" } ?: "") + "." else null
+                ).joinToString(" ")
+                loadRejectedFiles()
             } catch (e: Exception) {
                 CrashLogger.log("MusicViewModel", "Error deleting rejected files", e)
                 _errorMessage.value = "Error deleting rejected files: ${e.message}"
@@ -2962,6 +3002,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
             } else {
                 _errorMessage.value = "Deleted $deleted track${if (deleted == 1) "" else "s"}"
             }
+            loadRejectedFiles()
         }
     }
 
@@ -3533,7 +3574,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
                 } else {
                     CrashLogger.log("MusicViewModel", "No rejected folder URI found")
                     emptyList()
-                }
+                } + fileManager.pendingRejectedFiles()
                     withContext(Dispatchers.Main) {
                         val sortedRejectedFiles = rejectedFiles.map { it.copy(sourcePlaylist = PlaylistTab.REJECTED) }
                             .sortedByDescending { it.dateAdded }

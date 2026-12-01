@@ -145,6 +145,12 @@ private fun formatFileSize(sizeBytes: Long): String {
  */
 data class FolderLocation(val place: String, val kind: String, val parts: List<String>)
 
+/** "3 on the phone, 12 on Diverse · ACER": where the rejected files are, for the delete dialogs. */
+fun rejectedWhere(files: List<com.example.mobiledigger.model.MusicFile>, drives: List<com.example.mobiledigger.file.drives.NetworkDrive>): String =
+    files.groupingBy { com.example.mobiledigger.file.drives.DriveProxy.parse(it.uri)?.first }.eachCount()
+        .map { (id, n) -> "$n on " + if (id == null) "the phone" else drives.firstOrNull { it.id == id }?.name ?: "a drive" }
+        .sorted().joinToString(", ")
+
 fun folderLocation(
     fileUri: android.net.Uri?,
     drives: List<com.example.mobiledigger.file.drives.NetworkDrive>
@@ -159,7 +165,7 @@ fun folderLocation(
             else -> "network"
         }
         val place = when (d?.type) {
-            com.example.mobiledigger.file.drives.DriveType.MOBILEDIGGER -> "Pi"
+            com.example.mobiledigger.file.drives.DriveType.MOBILEDIGGER -> "Music server"
             com.example.mobiledigger.file.drives.DriveType.SMB -> "Network (SMB)"
             com.example.mobiledigger.file.drives.DriveType.WEBDAV -> "Network (WebDAV)"
             com.example.mobiledigger.file.drives.DriveType.USB -> "USB drive"
@@ -474,7 +480,7 @@ fun MusicPlayerScreen(
             titleContentColor = MaterialTheme.colorScheme.onSurface,
             textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
             title = { Text("Delete Rejected Files?") },
-            text = { Text("All files have been sorted! Would you like to delete all files from the 'Rejected' folder to free up space?") },
+            text = { Text("All files have been sorted! Delete the rejected files now?\n${rejectedWhere(rejectedFiles, viewModel.drives.value)}") },
             confirmButton = {
                 Button(
                     onClick = { 
@@ -540,6 +546,8 @@ fun MusicPlayerScreen(
                         if (actionType == PlaylistTab.TODO)
                             "This will PERMANENTLY delete the $fileCount ${if (todoFiltered) (if (lossyOnly) "lossy " else "lossless ") else ""}track${if (fileCount == 1) "" else "s"} shown in To Do" +
                                 (if (todoFiltered) " (only what the filter shows)." else ".")
+                        else if (actionType == PlaylistTab.REJECTED)
+                            "This will PERMANENTLY delete all rejected files, also from your drives:\n${rejectedWhere(rejectedFiles, viewModel.drives.value)}"
                         else "This will PERMANENTLY delete ALL files in the '$playlistName' folder.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color.Red,

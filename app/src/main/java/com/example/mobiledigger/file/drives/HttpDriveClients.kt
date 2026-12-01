@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 internal object Http {
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
@@ -29,9 +29,15 @@ internal object Http {
     fun fail(resp: Response, what: String): Nothing {
         val code = resp.code
         resp.close()
+        if (code == 401) {
+            // Nothing was sent: the server just wants a login. Something was sent: it's wrong.
+            val sent = resp.request.header("Authorization") != null
+            throw DriveAuthException(if (sent) "Wrong username or password" else "This server needs a password")
+        }
         throw DriveException(
             when (code) {
-                401, 403 -> "Wrong username or password ($code)"
+                403 -> "Access denied (403). Check the username and permissions."
+                429 -> "Too many wrong passwords. The server is refusing this phone; wait 5 minutes and try again."
                 404 -> "$what not found (404). Check the address."
                 405 -> "This address doesn't speak WebDAV (405)"
                 else -> "$what failed: HTTP $code"
@@ -41,9 +47,14 @@ internal object Http {
 
     fun friendly(e: Exception, address: String): DriveException = when (e) {
         is DriveException -> e
-        is java.net.UnknownHostException -> DriveException("Can't find \"$address\". Check the address.", e)
-        is java.net.ConnectException -> DriveException("Nothing answered at $address. Is the drive on and on this Wi-Fi?", e)
-        is java.net.SocketTimeoutException -> DriveException("$address took too long to answer", e)
+        is java.net.UnknownHostException -> DriveUnreachableException("Can't find \"$address\" on this Wi-Fi.", e)
+        is java.net.ConnectException, is java.net.NoRouteToHostException ->
+            DriveUnreachableException("Nothing answered at $address. It may be off, on another Wi-Fi, or its address changed.", e)
+        is java.net.SocketTimeoutException -> DriveUnreachableException("$address took too long to answer", e)
+        is java.net.SocketException ->
+            if (Regex("down|unreach|no route", RegexOption.IGNORE_CASE).containsMatchIn(e.message ?: ""))
+                DriveUnreachableException("Nothing answered at $address. It may be off, on another Wi-Fi, or its address changed.", e)
+            else DriveException("The connection to $address was cut off. Try again.", e)
         is javax.net.ssl.SSLException -> DriveException("Secure connection failed. Try http:// instead of https://", e)
         else -> DriveException(e.message ?: e.javaClass.simpleName, e)
     }
@@ -77,7 +88,12 @@ class MobileDiggerServerClient(private val drive: NetworkDrive) : DriveClient {
     }
 
     private fun req(url: String) = Request.Builder().url(url).apply {
-        if (drive.password.isNotBlank()) header("X-Dashboard-Password", drive.password)
+        if (drive.password.isNotBlank()) {
+            // Current servers: Basic auth with the dashboard password (any username).
+            // Older ones only looked at the X-Dashboard-Password header.
+            header("Authorization", Credentials.basic(drive.username.ifBlank { "mobiledigger" }, drive.password, Charsets.UTF_8))
+            runCatching { header("X-Dashboard-Password", drive.password) } // throws on non-ASCII
+        }
     }
 
     /**
@@ -88,17 +104,18 @@ class MobileDiggerServerClient(private val drive: NetworkDrive) : DriveClient {
      * when write access is set up. If the server is down, SMB is used for everything.
      */
     override fun list(path: String): List<RemoteEntry> {
-        val smb = writer
         val fromServer = try { serverList(path) } catch (e: Exception) {
-            if (smb == null) throw e
+            val smb = runCatching { writer }.getOrNull() ?: throw e
             com.example.mobiledigger.util.CrashLogger.log("MobileDiggerServerClient", "Server listing failed, using SMB", e)
             return smb.list(rel(path))
         }
-        if (smb == null) return fromServer
+        if (drive.writeShare.isBlank() || writerBroken) return fromServer
         val archives = try {
-            smb.list(rel(path)).filter { !it.isDir && DriveClients.isArchive(it.name) }
+            w().list(rel(path)).filter { !it.isDir && DriveClients.isArchive(it.name) }
         } catch (e: Exception) {
             com.example.mobiledigger.util.CrashLogger.log("MobileDiggerServerClient", "SMB archive listing failed for $path", e)
+            // Share gone or login refused: don't reconnect for every folder of a big library.
+            if (path.isBlank() || e is DriveAuthException || e is DriveUnreachableException || writerError != null || "No share" in (e.message ?: "")) writerBroken = true
             emptyList()
         }
         val known = fromServer.mapTo(HashSet()) { it.name }
@@ -136,8 +153,7 @@ class MobileDiggerServerClient(private val drive: NetworkDrive) : DriveClient {
 
     override fun open(path: String, offset: Long): RemoteStream {
         // The server only serves audio; archives and other files come from the SMB share.
-        val w = writer
-        if (w != null && !DriveClients.isAudio(path)) return w.open(rel(path), offset)
+        if (canWrite && !DriveClients.isAudio(path)) return w().open(rel(path), offset)
         return serverOpen(path, offset)
     }
 
@@ -150,15 +166,58 @@ class MobileDiggerServerClient(private val drive: NetworkDrive) : DriveClient {
         Http.openRanged(req(url), offset, "File")
     } catch (e: Exception) { throw Http.friendly(e, drive.address) }
 
-    /** Writes go to the SMB share on the same machine, if one is configured. */
-    private val writer: SmbDriveClient? by lazy {
-        if (drive.writeShare.isBlank()) null else SmbDriveClient(
-            NetworkDrive(
-                id = drive.id, name = drive.name, type = DriveType.SMB,
-                address = java.net.URI(base).host ?: drive.address.substringBefore(':'),
-                share = drive.writeShare, username = drive.writeUser, password = drive.writePassword
-            )
-        )
+    @Volatile private var writerBroken = false
+
+    private var writerClient: SmbDriveClient? = null
+    private var writerError: DriveException? = null
+
+    private fun smb(root: String) = SmbDriveClient(
+        NetworkDrive(
+            id = drive.id, name = drive.name, type = DriveType.SMB,
+            address = java.net.URI(base).host ?: drive.address.substringBefore(':'),
+            share = shareName, username = drive.writeUser, password = drive.writePassword
+        ), root
+    )
+    private val shareName = drive.writeShare.trim().trim('/', '\\').replace('\\', '/').substringBefore('/')
+    private val shareFolder = drive.writeShare.trim().trim('/', '\\').replace('\\', '/').substringAfter('/', "")
+
+    /**
+     * Writes go to the SMB share on the same machine, if one is configured ("share" or
+     * "share/folder"). With just a share name, the library may be the share itself or a folder in
+     * it (music/TelegramMusic), so its place is found by comparing folder names with the server's.
+     * Writing into a share that doesn't hold the library would touch the wrong files: refused.
+     */
+    private val writer: SmbDriveClient?
+        @Synchronized get() {
+            if (drive.writeShare.isBlank()) return null
+            writerClient?.let { return it }
+            writerError?.let { throw it }
+            val root = if (shareFolder.isNotEmpty()) shareFolder else findLibrary()
+            return smb(root).also { writerClient = it }
+        }
+
+    private fun findLibrary(): String {
+        val top = serverList("").filter { it.isDir }.map { it.name }.toSet()
+        val probe = smb("")
+        try {
+            val dirs = probe.list("").filter { it.isDir }.map { it.name }
+            if (top.isEmpty()) return ""
+            val need = minOf(3, top.size)
+            if (dirs.count { it in top } >= need) return ""
+            return dirs.map { d -> d to runCatching { probe.list(d) }.getOrDefault(emptyList()).count { it.isDir && it.name in top } }
+                .filter { it.second >= need }.maxByOrNull { it.second }?.first
+                ?: throw DriveException(
+                    "The shared folder \"$shareName\" doesn't hold this music library. Pick another one, or add the folder: $shareName/Folder"
+                ).also { writerError = it }
+        } finally { runCatching { probe.close() } }
+    }
+
+    /** Checks write access; returns the exact "share" or "share/folder" that holds the library. */
+    fun writeLocation(): String {
+        val root = shareFolder.ifEmpty { findLibrary() }
+        val c = smb(root)
+        try { c.list("") } finally { runCatching { c.close() } }
+        return if (root.isEmpty()) shareName else "$shareName/$root"
     }
 
     override val canWrite: Boolean get() = drive.writeShare.isNotBlank()
@@ -170,7 +229,7 @@ class MobileDiggerServerClient(private val drive: NetworkDrive) : DriveClient {
     override fun deleteFolder(path: String) = w().deleteFolder(rel(path))
     override fun mkdirs(path: String) = w().mkdirs(rel(path))
     override fun write(path: String, input: java.io.InputStream, length: Long) = w().write(rel(path), input, length)
-    override fun close() { runCatching { if (drive.writeShare.isNotBlank()) writer?.close() } }
+    @Synchronized override fun close() { runCatching { writerClient?.close() } }
 }
 
 /** Plain WebDAV (RFC 4918): PROPFIND Depth 1 for listing, ranged GET for reading, Basic auth. */

@@ -124,6 +124,16 @@ object SortHistory {
         _version.value++
     }
 
+    /** The track ended up somewhere else later (e.g. deleted from its drive); time and verdict stay. */
+    @Synchronized
+    fun setDestination(name: String, size: Long, destination: String) {
+        val k = key(name, size)
+        val e = entries[k]?.copy(destination = destination) ?: return
+        entries[k] = e
+        runCatching { file?.appendText(line(k, e)) }
+        _version.value++
+    }
+
     /** Undo of a sort: put the track back to what it was before that sort (usually "never sorted"). */
     @Synchronized
     fun forget(file: MusicFile) {

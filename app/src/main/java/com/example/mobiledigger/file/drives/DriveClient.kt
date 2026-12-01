@@ -39,7 +39,13 @@ interface DriveClient {
     fun close() {}
 }
 
-class DriveException(message: String, cause: Throwable? = null) : Exception(message, cause)
+open class DriveException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/** The drive answered but wants a (different) username or password. */
+class DriveAuthException(message: String, cause: Throwable? = null) : DriveException(message, cause)
+
+/** Nothing usable at the saved address: switched off, other Wi-Fi, or the address changed. */
+class DriveUnreachableException(message: String, cause: Throwable? = null) : DriveException(message, cause)
 
 object DriveClients {
     val AUDIO_EXTENSIONS = setOf("mp3", "wav", "flac", "aac", "ogg", "m4a", "aif", "aiff")
@@ -61,7 +67,8 @@ object DriveClients {
     /** Recursively collects audio files (and archives) under [root] as (folder, file) pairs, up to [limit]. */
     fun listAudioRecursive(
         client: DriveClient, root: String, limit: Int = 2000,
-        archives: MutableList<Pair<String, RemoteEntry>>? = null
+        archives: MutableList<Pair<String, RemoteEntry>>? = null,
+        skip: (RemoteEntry) -> Boolean = { false }
     ): List<Pair<String, RemoteEntry>> {
         val out = mutableListOf<Pair<String, RemoteEntry>>()
         fun walk(path: String, depth: Int) {
@@ -69,7 +76,7 @@ object DriveClients {
             val entries = try { client.list(path) } catch (e: Exception) {
                 if (depth == 0) throw e else return
             }
-            entries.filter { !it.isDir && isAudio(it.name) }.sortedBy { it.name.lowercase() }
+            entries.filter { !it.isDir && isAudio(it.name) && !skip(it) }.sortedBy { it.name.lowercase() }
                 .forEach { if (out.size < limit) out.add(path to it) }
             archives?.let { a -> entries.filter { !it.isDir && isArchive(it.name) }.forEach { a.add(path to it) } }
             entries.filter { it.isDir }.sortedBy { it.name.lowercase() }.forEach { walk(it.path, depth + 1) }

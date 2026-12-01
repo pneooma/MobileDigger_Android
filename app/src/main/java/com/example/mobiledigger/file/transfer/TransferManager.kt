@@ -148,7 +148,8 @@ object TransferManager {
                 for (e in client.list(path).sortedBy { it.name.lowercase() }) {
                     if (e.name.startsWith(".") || e.name.startsWith("$") || e.name in SYSTEM_DIRS) continue
                     if (e.isDir) walk(e.path, depth + 1)
-                    else {
+                    // Rejected tracks wait on the drive to be deleted: never brought to the phone.
+                    else if (!com.example.mobiledigger.file.drives.PendingRejects.contains(drive.id, e.path)) {
                         val inside = if (root.isEmpty()) e.path.trim('/') else e.path.trim('/').removePrefix("$root/")
                         out += TransferFile(e.path, "$top/$inside", e.size)
                     }

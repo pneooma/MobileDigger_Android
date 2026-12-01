@@ -170,9 +170,6 @@ class FileManager(private val context: Context) {
     @Volatile var lastArchives: List<com.example.mobiledigger.file.archives.ArchiveItem> = emptyList()
     private val scanArchives = mutableListOf<com.example.mobiledigger.file.archives.ArchiveItem>()
 
-    /** Set by the ViewModel: plain-language notes about network-drive actions (e.g. a failed delete). */
-    @Volatile var onDriveNotice: ((String) -> Unit)? = null
-
     /** Last network-drive error, for the UI (null when the last load worked). */
     @Volatile var lastDriveError: String? = null
 
@@ -202,7 +199,8 @@ class FileManager(private val context: Context) {
         val client = com.example.mobiledigger.file.drives.DriveClients.create(drive)
         try {
             val archives = mutableListOf<Pair<String, com.example.mobiledigger.file.drives.RemoteEntry>>()
-            val found = com.example.mobiledigger.file.drives.DriveClients.listAudioRecursive(client, path, archives = archives)
+            val found = com.example.mobiledigger.file.drives.DriveClients.listAudioRecursive(
+                client, path, archives = archives, skip = { com.example.mobiledigger.file.drives.PendingRejects.contains(drive.id, it.path) })
             val tracks = found.map { (folder, e) ->
                 MusicFile(
                     uri = com.example.mobiledigger.file.drives.DriveProxy.uriFor(drive.id, e.path),
@@ -232,7 +230,8 @@ class FileManager(private val context: Context) {
         val client = com.example.mobiledigger.file.drives.DriveClients.create(drive)
         try {
             val archives = mutableListOf<Pair<String, com.example.mobiledigger.file.drives.RemoteEntry>>()
-            val found = com.example.mobiledigger.file.drives.DriveClients.listAudioRecursive(client, drive.folder, archives = archives)
+            val found = com.example.mobiledigger.file.drives.DriveClients.listAudioRecursive(
+                client, drive.folder, archives = archives, skip = { com.example.mobiledigger.file.drives.PendingRejects.contains(drive.id, it.path) })
             synchronized(scanArchives) {
                 archives.forEach { (folder, e) ->
                     scanArchives.add(
@@ -503,28 +502,49 @@ class FileManager(private val context: Context) {
         return lowered.contains(".trashed") || lowered.startsWith('.') || lowered.startsWith("._") || lowered.contains("/.trash")
     }
     
-    /**
-     * Rejecting a track that lives on a network drive deletes it from the drive.
-     * If the drive refuses (read-only Pi server, permissions, offline) the user is told and the
-     * file stays on the drive; it still leaves the To Do list.
-     */
-    private fun deleteFromDrive(musicFile: MusicFile, driveId: String, path: String) {
-        val drive = com.example.mobiledigger.file.drives.DriveStore(context).get(driveId)
-        if (drive == null) {
-            onDriveNotice?.invoke("${musicFile.name} wasn't deleted: its network drive is no longer saved.")
-            return
+    private fun driveName(id: String) =
+        com.example.mobiledigger.file.drives.DriveStore(context).get(id)?.name?.ifBlank { null } ?: "the drive"
+
+    /** Rejected drive tracks as rows for the Rejected list (they're still on their drives). */
+    fun pendingRejectedFiles(): List<MusicFile> {
+        val all = com.example.mobiledigger.file.drives.PendingRejects.all()
+        if (all.isEmpty()) return emptyList()
+        com.example.mobiledigger.file.drives.DriveProxy.ensureStarted(context)
+        val saved = com.example.mobiledigger.file.drives.DriveStore(context).all().mapTo(HashSet()) { it.id }
+        return all.filter { it.driveId in saved }.map {
+            MusicFile(
+                uri = com.example.mobiledigger.file.drives.DriveProxy.uriFor(it.driveId, it.path),
+                name = it.name, size = it.size, duration = 0L, dateAdded = it.time,
+                sourcePlaylist = com.example.mobiledigger.viewmodel.PlaylistTab.REJECTED
+            )
         }
-        val client = com.example.mobiledigger.file.drives.DriveClients.create(drive)
-        try {
-            client.delete(path)
-            CrashLogger.log("FileManager", "Deleted ${musicFile.name} from drive '${drive.name}'")
-            onDriveNotice?.invoke("Deleted ${musicFile.name} from ${drive.name}")
-        } catch (e: Exception) {
-            CrashLogger.log("FileManager", "Could not delete ${musicFile.name} from '${drive.name}'", e)
-            onDriveNotice?.invoke("Couldn't delete ${musicFile.name} from ${drive.name}. ${e.message ?: ""} It's still on the drive.".trim())
-        } finally {
-            runCatching { client.close() }
+    }
+
+    /** What "Delete rejected" did on drives: how many per drive, and what couldn't be deleted (file, why). */
+    class DriveDeleteReport(val deletedPerDrive: Map<String, Int>, val failed: List<Pair<String, String>>)
+
+    /** Deletes [items] from their drives. What fails stays in the Rejected list. */
+    suspend fun deletePendingRejects(
+        items: List<com.example.mobiledigger.file.drives.PendingReject>, onProgress: (Int) -> Unit
+    ): DriveDeleteReport = withContext(Dispatchers.IO) {
+        val per = LinkedHashMap<String, Int>()
+        val failed = mutableListOf<Pair<String, String>>()
+        var n = 0
+        for ((driveId, group) in items.groupBy { it.driveId }) {
+            val drive = com.example.mobiledigger.file.drives.DriveStore(context).get(driveId)
+            if (drive == null) { failed += group.map { it.name to "Its drive is no longer saved" }; continue }
+            val client = com.example.mobiledigger.file.drives.DriveClients.create(drive)
+            val r = try {
+                com.example.mobiledigger.file.drives.RejectDeleter.run(client, group) { onProgress(++n) }
+            } finally { runCatching { client.close() } }
+            com.example.mobiledigger.file.drives.PendingRejects.removeAll(r.deleted + r.alreadyGone)
+            r.deleted.forEach { com.example.mobiledigger.util.SortHistory.setDestination(it.name, it.size, "Deleted from ${drive.name}") }
+            r.deleted.forEach { CrashLogger.log("FileManager", "Deleted ${it.path} from drive '${drive.name}'") }
+            r.failed.forEach { (p, why) -> CrashLogger.log("FileManager", "Could not delete ${p.path} from '${drive.name}': $why") }
+            if (r.deleted.isNotEmpty()) per[drive.name] = (per[drive.name] ?: 0) + r.deleted.size
+            failed += r.failed.map { (p, why) -> p.name to why }
         }
+        DriveDeleteReport(per, failed)
     }
 
     /**
@@ -535,7 +555,11 @@ class FileManager(private val context: Context) {
         com.example.mobiledigger.file.drives.DriveProxy.parse(musicFile.uri)?.let { (driveId, path) ->
             val drive = com.example.mobiledigger.file.drives.DriveStore(context).get(driveId) ?: return@withContext false
             val client = com.example.mobiledigger.file.drives.DriveClients.create(drive)
-            return@withContext try { client.delete(path); true } catch (e: Exception) {
+            return@withContext try {
+                client.delete(path)
+                com.example.mobiledigger.file.drives.PendingRejects.remove(driveId, path)
+                true
+            } catch (e: Exception) {
                 CrashLogger.log("FileManager", "Delete on drive failed: ${musicFile.name}", e); false
             } finally { runCatching { client.close() } }
         }
@@ -550,7 +574,11 @@ class FileManager(private val context: Context) {
 
     suspend fun sortFile(musicFile: MusicFile, action: SortAction): Boolean =
         sortFileInner(musicFile, action).also { ok ->
-            if (ok) com.example.mobiledigger.util.SortHistory.record(musicFile, action == SortAction.LIKE, resultsPath(if (action == SortAction.LIKE) "Liked" else "Rejected"))
+            if (ok) com.example.mobiledigger.util.SortHistory.record(musicFile, action == SortAction.LIKE,
+                com.example.mobiledigger.file.drives.DriveProxy.parse(musicFile.uri)
+                    // Drive tracks aren't moved anywhere: they stay where they are.
+                    ?.let { (id, _) -> "Still on ${driveName(id)}" + if (action == SortAction.LIKE) "" else " (marked as rejected)" }
+                    ?: resultsPath(if (action == SortAction.LIKE) "Liked" else "Rejected"))
         }
 
     private suspend fun sortFileInner(musicFile: MusicFile, action: SortAction): Boolean {
@@ -559,8 +587,12 @@ class FileManager(private val context: Context) {
             // Report success so the UI playlists still update.
             val scheme = musicFile.uri.scheme
             com.example.mobiledigger.file.drives.DriveProxy.parse(musicFile.uri)?.let { (driveId, path) ->
-                if (action == SortAction.DISLIKE) deleteFromDrive(musicFile, driveId, path)
-                // Liking a network track keeps it where it is on the drive.
+                // Rejecting only marks it (deleted later, with the Rejected list); liking takes the mark
+                // off. Either way the file stays where it is on the drive.
+                if (action == SortAction.DISLIKE) return@withContext com.example.mobiledigger.file.drives.PendingRejects.add(
+                    com.example.mobiledigger.file.drives.PendingReject(driveId, path, musicFile.name, musicFile.size, System.currentTimeMillis())
+                )
+                com.example.mobiledigger.file.drives.PendingRejects.remove(driveId, path)
                 return@withContext true
             }
             if (scheme == "http" || scheme == "https") {
@@ -876,6 +908,11 @@ class FileManager(private val context: Context) {
     }
 
     suspend fun undoSort(result: com.example.mobiledigger.model.SortResult): MusicFile? = withContext(Dispatchers.IO) {
+        com.example.mobiledigger.file.drives.DriveProxy.parse(result.musicFile.uri)?.let { (driveId, path) ->
+            // Never left the drive: just take the mark off.
+            com.example.mobiledigger.file.drives.PendingRejects.remove(driveId, path)
+            return@withContext result.musicFile.copy(sourcePlaylist = com.example.mobiledigger.viewmodel.PlaylistTab.TODO)
+        }
         try {
             val root = destinationFolder ?: selectedFolder ?: return@withContext null
             val sourceFolderName = when (result.action) {

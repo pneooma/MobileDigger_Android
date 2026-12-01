@@ -61,7 +61,10 @@ fun driveIcon(type: DriveType): ImageVector = when (type) {
 
 private sealed interface DrivesPage {
     data object List : DrivesPage
-    data class Edit(val drive: NetworkDrive?) : DrivesPage
+    /** Edits a saved drive, or (with [prefill]) starts from what's already known. */
+    data class Edit(val drive: NetworkDrive?, val prefill: NetworkDrive? = null) : DrivesPage
+    data class Find(val fixing: NetworkDrive?) : DrivesPage
+    data class Connect(val target: ConnectTarget) : DrivesPage
     data class Browse(val drive: NetworkDrive) : DrivesPage
 }
 
@@ -76,7 +79,11 @@ fun NetworkDrivesDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
 
     Dialog(
         onDismissRequest = {
-            if (page is DrivesPage.List) onDismiss() else page = DrivesPage.List
+            when (val p = page) {
+                DrivesPage.List -> onDismiss()
+                is DrivesPage.Connect -> page = DrivesPage.Find(p.target.fixing)
+                else -> page = DrivesPage.List
+            }
         },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
@@ -99,14 +106,31 @@ fun NetworkDrivesDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                         activeId = activeId,
                         viewModel = viewModel,
                         onClose = onDismiss,
-                        onAdd = { page = DrivesPage.Edit(null) },
+                        onAdd = { page = DrivesPage.Find(null) },
                         onEdit = { page = DrivesPage.Edit(it) },
                         onOpen = { d -> viewModel.browseDrive(d, d.folder); page = DrivesPage.Browse(d) },
                         onDelete = { viewModel.deleteDrive(it.id) },
                         onDisconnect = { viewModel.disconnectDrive() }
                     )
+                    is DrivesPage.Find -> FindDrivesPage(
+                        fixing = p.fixing, drives = drives,
+                        onBack = { page = DrivesPage.List },
+                        onConnect = { page = DrivesPage.Connect(it) },
+                        onManual = { page = DrivesPage.Edit(p.fixing) }
+                    )
+                    is DrivesPage.Connect -> ConnectDrivePage(
+                        target = p.target, viewModel = viewModel,
+                        onBack = { page = DrivesPage.Find(p.target.fixing) },
+                        onManual = { d -> page = DrivesPage.Edit(drives.firstOrNull { it.id == d.id }, d) },
+                        onSaved = { d ->
+                            viewModel.saveDrive(d)
+                            viewModel.browseDrive(d, d.folder)
+                            page = DrivesPage.Browse(d)
+                        }
+                    )
                     is DrivesPage.Edit -> DriveEditPage(
-                        initial = p.drive,
+                        initial = p.prefill ?: p.drive,
+                        isNew = p.drive == null,
                         viewModel = viewModel,
                         onBack = { page = DrivesPage.List },
                         onSaved = { d, open ->
@@ -118,7 +142,11 @@ fun NetworkDrivesDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                         drive = p.drive,
                         viewModel = viewModel,
                         onBack = { page = DrivesPage.List },
-                        onLoad = { folder -> viewModel.loadDrive(p.drive, folder); onDismiss() }
+                        onLoad = { folder -> viewModel.loadDrive(p.drive, folder); onDismiss() },
+                        onFind = { page = DrivesPage.Find(p.drive) },
+                        onLogin = {
+                            page = DrivesPage.Connect(ConnectTarget(p.drive.name, p.drive, needsPassword = true, fixing = p.drive))
+                        }
                     )
                 }
             }
@@ -127,7 +155,7 @@ fun NetworkDrivesDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun PageHeader(title: String, subtitle: String?, onBack: (() -> Unit)?, onClose: (() -> Unit)?) {
+internal fun PageHeader(title: String, subtitle: String?, onBack: (() -> Unit)?, onClose: (() -> Unit)?) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 12.dp)) {
         if (onBack != null) IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         else Spacer(Modifier.width(12.dp))
@@ -233,7 +261,7 @@ private fun DriveListPage(
 
             item { SectionLabel("Network") }
             if (network.isEmpty()) item {
-                HintCard(Icons.Default.Router, "No network drives yet", "Shared folders (SMB), WebDAV and the MobileDigger server.")
+                HintCard(Icons.Default.Router, "No network drives yet", "Tap “Add a network drive” and the app looks for computers, NAS boxes and music servers on your Wi-Fi.")
             }
             items(network, key = { it.id }) { d ->
                 DriveCard(d, d.id == activeId, onOpen = { onOpen(d) }, onEdit = { onEdit(d) }, onDelete = { confirmDelete = d })
@@ -258,7 +286,7 @@ private fun DriveListPage(
             text = {
                 Text(
                     if (usb) "The app stops having access to this drive. Nothing on it is touched; you can allow access again any time."
-                    else "This only removes the saved connection. Nothing on the drive is touched."
+                    else "This only removes the saved connection. Nothing on the drive is touched, but tracks marked as rejected on it are forgotten."
                 )
             },
             confirmButton = { TextButton(onClick = { onDelete(d); confirmDelete = null }) { Text(if (usb) "Forget" else "Remove") } },
@@ -416,6 +444,7 @@ private fun DriveCard(d: NetworkDrive, active: Boolean, onOpen: () -> Unit, onEd
 @Composable
 private fun DriveEditPage(
     initial: NetworkDrive?,
+    isNew: Boolean,
     viewModel: MusicViewModel,
     onBack: () -> Unit,
     onSaved: (NetworkDrive, open: Boolean) -> Unit
@@ -460,7 +489,7 @@ private fun DriveEditPage(
     val canSave = address.isNotBlank() && (type != DriveType.SMB || share.isNotBlank())
 
     Column(Modifier.fillMaxWidth()) {
-        PageHeader(if (initial == null) "Add a drive" else "Edit ${initial.name}", null, onBack, null)
+        PageHeader(if (isNew) "Add a drive" else "Edit ${initial?.name ?: "drive"}", null, onBack, null)
         Column(
             Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -508,7 +537,7 @@ private fun DriveEditPage(
                     Text(when (type) {
                         DriveType.SMB -> "192.168.1.20 or nas.local"
                         DriveType.WEBDAV -> "http://nas.local:5005/music"
-                        DriveType.MOBILEDIGGER, DriveType.USB -> "192.168.1.129:8080"
+                        DriveType.MOBILEDIGGER, DriveType.USB -> "192.168.1.20:8080"
                     })
                 },
                 leadingIcon = { Icon(Icons.Default.Link, null) },
@@ -523,6 +552,7 @@ private fun DriveEditPage(
                     leadingIcon = { Icon(Icons.Default.FolderShared, null) },
                     singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
                 )
+                SharePicker(viewModel, address, user, pass, domain) { share = it; testResult = null }
             }
             if (type != DriveType.MOBILEDIGGER) {
                 OutlinedTextField(
@@ -582,10 +612,14 @@ private fun DriveEditPage(
                     OutlinedTextField(
                         value = writeShare, onValueChange = { writeShare = it; testResult = null },
                         label = { Text("Share name") }, placeholder = { Text("music") },
-                        supportingText = { Text("The shared folder that holds the same music library.") },
+                        supportingText = { Text("The shared folder that holds the same music library. If it is in a folder there, the app finds it.") },
                         leadingIcon = { Icon(Icons.Default.FolderShared, null) },
                         singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)
                     )
+                    SharePicker(
+                        viewModel, address.trim().substringAfter("://").substringBefore('/').substringBefore(':'),
+                        writeUser, writePass, ""
+                    ) { writeShare = it; testResult = null }
                     OutlinedTextField(
                         value = writeUser, onValueChange = { writeUser = it; testResult = null },
                         label = { Text("Share username") },
@@ -656,10 +690,47 @@ private fun DriveEditPage(
     }
 }
 
+/** "Show shared folders": asks the computer, so the share name doesn't have to be known by heart. */
+@Composable
+private fun SharePicker(viewModel: MusicViewModel, address: String, user: String, pass: String, domain: String, onPick: (String) -> Unit) {
+    var busy by remember { mutableStateOf(false) }
+    var found by remember { mutableStateOf<List<String>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(address, user, pass) { found = null; error = null }
+    val scope = rememberCoroutineScope()
+    Column {
+        TextButton(
+            enabled = address.isNotBlank() && !busy,
+            onClick = {
+                busy = true; found = null; error = null
+                scope.launch {
+                    viewModel.listShares(address, user, pass, domain)
+                        .onSuccess { found = it }.onFailure { error = it.message ?: "Couldn't ask the computer" }
+                    busy = false
+                }
+            }
+        ) {
+            if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            else Icon(Icons.Default.Search, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp)); Text("Show shared folders")
+        }
+        found?.let { list ->
+            if (list.isEmpty()) Text("No shared folders for this user.", style = MaterialTheme.typography.bodySmall)
+            else Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                list.forEach { s -> AssistChip(onClick = { onPick(s) }, label = { Text(s) }) }
+            }
+        }
+        error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+    }
+}
+
 // ---------------------------------------------------------------- folder browser
 
 @Composable
-private fun DriveBrowsePage(drive: NetworkDrive, viewModel: MusicViewModel, onBack: () -> Unit, onLoad: (String) -> Unit) {
+private fun DriveBrowsePage(
+    drive: NetworkDrive, viewModel: MusicViewModel, onBack: () -> Unit, onLoad: (String) -> Unit,
+    onFind: () -> Unit, onLogin: () -> Unit
+) {
     val st by viewModel.driveBrowse.collectAsState()
     val path = st.path
     var showTransfer by remember { mutableStateOf(false) }
@@ -692,6 +763,12 @@ private fun DriveBrowsePage(drive: NetworkDrive, viewModel: MusicViewModel, onBa
                     Spacer(Modifier.height(10.dp))
                     Text(st.error ?: "", style = MaterialTheme.typography.bodyMedium, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                     Spacer(Modifier.height(10.dp))
+                    if (st.needsLogin && drive.type.isNetwork) Button(onClick = onLogin) { Text("Enter the password") }
+                    if (st.unreachable && drive.type.isNetwork) Button(onClick = onFind) {
+                        Icon(Icons.Default.Search, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Find it on this Wi-Fi")
+                    }
+                    if (path.isNotBlank() && !st.needsLogin && !st.unreachable)
+                        Button(onClick = { viewModel.browseDrive(drive, "") }) { Text("Open the top folder") }
                     FilledTonalButton(onClick = { viewModel.browseDrive(drive, path) }) { Text("Try again") }
                 }
                 else -> LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 6.dp)) {

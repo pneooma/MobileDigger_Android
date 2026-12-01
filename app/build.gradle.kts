@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.mobiledigger"
         minSdk = 31
         targetSdk = 36
-         versionCode = 13112
-         versionName = "13.112"
+         versionCode = 13114
+         versionName = "13.114"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -111,6 +111,7 @@ dependencies {
     implementation("com.github.junrar:junrar:7.5.5")
 
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20231013") // Android's org.json is a stub in unit tests
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

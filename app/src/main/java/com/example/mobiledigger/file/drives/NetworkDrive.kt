@@ -34,7 +34,8 @@ data class NetworkDrive(
     val domain: String = "",
     val folder: String = "",
     /**
-     * MobileDigger server only: an SMB share on the same machine that holds the same library.
+     * MobileDigger server only: an SMB share on the same machine that holds the same library,
+     * as "share" or "share/folder".
      * When set, deleting (Reject) and unpacking archives go through SMB; reading still uses the server.
      */
     val writeShare: String = "",

@@ -24,6 +24,7 @@ class MobileDiggerApplication : Application() {
         super.onCreate()
         // Restore an unfinished network-drive copy/move as "paused" (user can Continue or Abort)
         com.example.mobiledigger.file.drives.DriveClients.appContext = applicationContext
+        com.example.mobiledigger.file.drives.PendingRejects.init(filesDir)
         com.example.mobiledigger.file.transfer.TransferManager.init(this)
         
         createNotificationChannels()

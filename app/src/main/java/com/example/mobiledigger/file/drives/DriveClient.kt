@@ -36,6 +36,12 @@ interface DriveClient {
     /** Writes [input] to [path], replacing an existing file. [length] = -1 if unknown. */
     fun write(path: String, input: InputStream, length: Long)
 
+    /** (free, total) bytes, or null when the drive can't tell. */
+    fun space(): Pair<Long, Long>? = null
+
+    /** Renames a file in place; returns its new path. */
+    fun rename(path: String, newName: String): String = throw DriveException("Renaming isn't supported on this drive")
+
     fun close() {}
 }
 

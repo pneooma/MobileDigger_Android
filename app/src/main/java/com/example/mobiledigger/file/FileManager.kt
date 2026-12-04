@@ -30,6 +30,11 @@ class FileManager(private val context: Context) {
     private val preferencesManager = PreferencesManager(context)
 
     
+    /** A file of the source: plain files (Downloads, read directly) or a SAF document. */
+    private fun docOf(uri: Uri): DocumentFile? =
+        if (uri.scheme == "file") uri.path?.let { DocumentFile.fromFile(File(it)) }
+        else DocumentFile.fromSingleUri(context, uri)
+
     fun setSelectedFolder(uri: Uri) {
         if (uri.scheme == "file") {
             // Direct file system access
@@ -165,6 +170,9 @@ class FileManager(private val context: Context) {
         CrashLogger.log("FileManager", "loadMusicFiles completed with ${musicFiles.size} files, ${lastArchives.size} archives")
         musicFiles
     }
+
+    /** Set by the ViewModel: a readable reason when a drive refused something. */
+    @Volatile var onDriveError: ((String) -> Unit)? = null
 
     /** Archives (.zip/.rar/.7z) found by the last loadMusicFiles(). */
     @Volatile var lastArchives: List<com.example.mobiledigger.file.archives.ArchiveItem> = emptyList()
@@ -535,7 +543,8 @@ class FileManager(private val context: Context) {
             if (drive == null) { failed += group.map { it.name to "Its drive is no longer saved" }; continue }
             val client = com.example.mobiledigger.file.drives.DriveClients.create(drive)
             val r = try {
-                com.example.mobiledigger.file.drives.RejectDeleter.run(client, group) { onProgress(++n) }
+                com.example.mobiledigger.file.drives.RejectDeleter.run(client, group,
+                    release = { com.example.mobiledigger.file.drives.DriveProxy.release(it.driveId, it.path) }) { onProgress(++n) }
             } finally { runCatching { client.close() } }
             com.example.mobiledigger.file.drives.PendingRejects.removeAll(r.deleted + r.alreadyGone)
             r.deleted.forEach { com.example.mobiledigger.util.SortHistory.setDestination(it.name, it.size, "Deleted from ${drive.name}") }
@@ -556,6 +565,7 @@ class FileManager(private val context: Context) {
             val drive = com.example.mobiledigger.file.drives.DriveStore(context).get(driveId) ?: return@withContext false
             val client = com.example.mobiledigger.file.drives.DriveClients.create(drive)
             return@withContext try {
+                com.example.mobiledigger.file.drives.DriveProxy.release(driveId, path)
                 client.delete(path)
                 com.example.mobiledigger.file.drives.PendingRejects.remove(driveId, path)
                 true
@@ -566,7 +576,7 @@ class FileManager(private val context: Context) {
         try {
             if (android.provider.DocumentsContract.isDocumentUri(context, musicFile.uri))
                 android.provider.DocumentsContract.deleteDocument(context.contentResolver, musicFile.uri)
-            else androidx.documentfile.provider.DocumentFile.fromSingleUri(context, musicFile.uri)?.delete() == true
+            else docOf(musicFile.uri)?.delete() == true
         } catch (e: Exception) {
             CrashLogger.log("FileManager", "Delete failed: ${musicFile.name}", e); false
         }
@@ -616,7 +626,7 @@ class FileManager(private val context: Context) {
                     null // We'll handle this differently below
                 } else {
                     // Regular DocumentFile handling
-                    val docFile = DocumentFile.fromSingleUri(context, musicFile.uri)
+                    val docFile = docOf(musicFile.uri)
                     if (docFile == null || !docFile.exists()) {
                         CrashLogger.log("FileManager", "Source file not found: ${musicFile.uri}")
                         return@withContext false
@@ -786,12 +796,13 @@ class FileManager(private val context: Context) {
         }
 
     private suspend fun moveToLikedFolderInner(musicFile: MusicFile, subfolderName: String?): MusicFile? = withContext(Dispatchers.IO) {
+        if (com.example.mobiledigger.file.drives.DriveProxy.isDriveUri(musicFile.uri)) return@withContext copyDriveTrackToLiked(musicFile, subfolderName)
         if (!isLocalMovable(musicFile.uri)) return@withContext null
         try {
             val liked = likedFolder(create = true) ?: return@withContext null
             val target = if (subfolderName.isNullOrBlank()) liked
                 else liked.findFile(subfolderName) ?: liked.createDirectory(subfolderName) ?: return@withContext null
-            val src = DocumentFile.fromSingleUri(context, musicFile.uri)
+            val src = docOf(musicFile.uri)
             if (src == null || !src.exists()) return@withContext null
             val desiredName = src.name ?: musicFile.name
             val safeName = resolveUniqueName(target, desiredName)
@@ -817,6 +828,55 @@ class FileManager(private val context: Context) {
         } catch (e: Exception) {
             CrashLogger.log("FileManager", "Error moving ${musicFile.name} to $subfolderName", e)
             null
+        }
+    }
+
+    /**
+     * A drive track put in a Liked folder: downloaded there. The original stays on the drive. It is
+     * written as "name.mdpart" and renamed once complete, so a cut-off copy never looks like a track.
+     */
+    private fun copyDriveTrackToLiked(musicFile: MusicFile, subfolderName: String?): MusicFile? {
+        val (driveId, path) = com.example.mobiledigger.file.drives.DriveProxy.parse(musicFile.uri) ?: return null
+        var part: Uri? = null
+        try {
+            val drive = com.example.mobiledigger.file.drives.DriveStore(context).get(driveId) ?: return null
+            val liked = likedFolder(create = true) ?: return null
+            val target = if (subfolderName.isNullOrBlank()) liked
+                else liked.findFile(subfolderName) ?: liked.createDirectory(subfolderName) ?: return null
+            val name = musicFile.name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            // Already there from an earlier time: no second copy.
+            target.findFile(name)?.takeIf { it.isFile && musicFile.size > 0 && it.length() == musicFile.size }?.let {
+                com.example.mobiledigger.file.drives.PendingRejects.remove(driveId, path)
+                return musicFile.copy(uri = it.uri, name = name)
+            }
+            val doc = target.createFile("application/octet-stream", "$name.mdpart") ?: return null
+            part = doc.uri
+            var written = 0L
+            for (attempt in 1..2) {
+                val client = com.example.mobiledigger.file.drives.DriveClients.create(drive)
+                try {
+                    written = client.open(path, 0).use { rs ->
+                        contentResolver.openOutputStream(doc.uri, "wt")!!.use { out -> rs.input.copyTo(out, 256 * 1024) }
+                    }
+                    break
+                } catch (e: Exception) {
+                    CrashLogger.log("FileManager", "Copy from '${drive.name}' failed (try $attempt): ${musicFile.name}", e)
+                    if (attempt == 2) throw e
+                } finally { runCatching { client.close() } }
+            }
+            if (musicFile.size > 0 && written != musicFile.size) throw java.io.IOException("only $written of ${musicFile.size} bytes arrived")
+            val renamed = DocumentsContract.renameDocument(contentResolver, doc.uri, resolveUniqueName(target, name))
+                ?: throw java.io.IOException("rename failed")
+            part = null
+            com.example.mobiledigger.file.drives.PendingRejects.remove(driveId, path)
+            val finalName = DocumentFile.fromSingleUri(context, renamed)?.name ?: name
+            CrashLogger.log("FileManager", "Copied $finalName from '${drive.name}' to Liked/${subfolderName ?: ""}")
+            return musicFile.copy(uri = renamed, name = finalName)
+        } catch (e: Exception) {
+            CrashLogger.log("FileManager", "Couldn't copy ${musicFile.name} to ${subfolderName ?: "Liked"}", e)
+            return null
+        } finally {
+            part?.let { p -> runCatching { DocumentsContract.deleteDocument(contentResolver, p) } }
         }
     }
 
@@ -850,7 +910,7 @@ class FileManager(private val context: Context) {
     suspend fun locate(musicFile: MusicFile): MusicFile? = withContext(Dispatchers.IO) {
         if (!isLocalMovable(musicFile.uri) || musicFile.uri.scheme == "file") return@withContext musicFile
         try {
-            if (DocumentFile.fromSingleUri(context, musicFile.uri)?.exists() == true) return@withContext musicFile
+            if (docOf(musicFile.uri)?.exists() == true) return@withContext musicFile
             val name = musicFile.name
             val liked = likedFolder(create = false)
             liked?.findFile(name)?.takeIf { it.isFile }?.let {
@@ -1085,6 +1145,12 @@ class FileManager(private val context: Context) {
 
     fun listSubfolders(parentUri: Uri): List<Uri> {
         val subfolders = mutableListOf<Uri>()
+        if (parentUri.scheme == "file") {
+            File(parentUri.path ?: return subfolders).listFiles()
+                ?.filter { it.isDirectory && !isHiddenOrTrashed(it.name) }
+                ?.sortedBy { it.name.lowercase() }?.forEach { subfolders.add(Uri.fromFile(it)) }
+            return subfolders
+        }
         try {
             val parentDocument = DocumentFile.fromTreeUri(context, parentUri)
             parentDocument?.listFiles()?.forEach { file ->
@@ -1101,6 +1167,10 @@ class FileManager(private val context: Context) {
     
     suspend fun loadMusicFilesFromSubfolder(subfolderUri: Uri): List<MusicFile> = withContext(Dispatchers.IO) {
         val musicFiles = mutableListOf<MusicFile>()
+        if (subfolderUri.scheme == "file") {
+            subfolderUri.path?.let { File(it) }?.takeIf { it.canRead() }?.let { musicFiles.addAll(scanForMusicFilesDirect(it)) }
+            return@withContext musicFiles
+        }
         try {
             val subfolderDocument = DocumentFile.fromTreeUri(context, subfolderUri) ?: DocumentFile.fromSingleUri(context, subfolderUri)
             subfolderDocument?.let { folder ->
@@ -1160,7 +1230,7 @@ class FileManager(private val context: Context) {
                     CrashLogger.log("FileManager", "Skipping subfolder move for remote file: ${musicFile.name}")
                     return@forEach
                 }
-                val sourceFile = DocumentFile.fromSingleUri(context, musicFile.uri)
+                val sourceFile = docOf(musicFile.uri)
                 if (sourceFile == null || !sourceFile.exists()) {
                     allSucceeded = false
                     return@forEach
@@ -1219,7 +1289,23 @@ class FileManager(private val context: Context) {
             val ext = if (dot > 0) oldName.substring(dot) else ""
             val newName = if (ext.isNotEmpty()) "$newBaseName$ext" else newBaseName
 
-            // Remote (Pi) files can't be renamed from the app.
+            com.example.mobiledigger.file.drives.DriveProxy.parse(musicFile.uri)?.let { (driveId, path) ->
+                val drive = com.example.mobiledigger.file.drives.DriveStore(context).get(driveId) ?: return@withContext null
+                val client = com.example.mobiledigger.file.drives.DriveClients.create(drive)
+                return@withContext try {
+                    val newPath = client.rename(path, newName)
+                    com.example.mobiledigger.file.drives.DriveProxy.alias(driveId, path, newPath)
+                    com.example.mobiledigger.file.drives.PendingRejects.remove(driveId, path)?.let {
+                        com.example.mobiledigger.file.drives.PendingRejects.add(it.copy(path = newPath, name = newPath.substringAfterLast('/')))
+                    }
+                    musicFile.copy(uri = com.example.mobiledigger.file.drives.DriveProxy.uriFor(driveId, newPath), name = newPath.substringAfterLast('/'))
+                } catch (e: Exception) {
+                    CrashLogger.log("FileManager", "Rename on '${drive.name}' failed: ${musicFile.name}", e)
+                    onDriveError?.invoke("Couldn't rename on ${drive.name}: ${e.message}")
+                    null
+                } finally { runCatching { client.close() } }
+            }
+            // Other remote files can't be renamed from the app.
             if (musicFile.uri.scheme == "http" || musicFile.uri.scheme == "https") {
                 CrashLogger.log("FileManager", "Skipping rename for remote file: ${musicFile.name}")
                 return@withContext null
@@ -1233,11 +1319,11 @@ class FileManager(private val context: Context) {
                 } else null
             } else {
                 // Try DocumentFile.renameTo first (attempt two-step rename if provider appends (1))
-                val df = DocumentFile.fromSingleUri(context, musicFile.uri)
+                val df = docOf(musicFile.uri)
                 if (df != null && df.exists()) {
                     val ok = try { df.renameTo(newName) } catch (_: Exception) { false }
                     if (ok) {
-                        val updated = DocumentFile.fromSingleUri(context, musicFile.uri)
+                        val updated = docOf(musicFile.uri)
                         var finalName = updated?.name ?: newName
                         // If provider still appended (1), try two-step rename (temp -> target) to avoid case-insensitive conflicts
                         if (finalName != newName && finalName.startsWith(newBaseName) && finalName.contains("(1)")) {
@@ -1245,7 +1331,7 @@ class FileManager(private val context: Context) {
                                 val tempName = "${newBaseName}_temp_${System.currentTimeMillis()}$ext"
                                 (updated ?: df).renameTo(tempName)
                                 (updated ?: df).renameTo(newName)
-                                finalName = (DocumentFile.fromSingleUri(context, musicFile.uri)?.name ?: newName)
+                                finalName = (docOf(musicFile.uri)?.name ?: newName)
                             } catch (_: Exception) {}
                         }
                         return@withContext musicFile.copy(uri = musicFile.uri, name = finalName)

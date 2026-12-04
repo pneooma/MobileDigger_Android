@@ -44,12 +44,25 @@ class PendingRejectsTest {
         )
         var seen = 0
         val r = RejectDeleter.run(d, listOf(p("A/1.flac", 10), p("A/2.flac", 20), p("A/gone.flac", 1),
-            p("B/changed.flac", 50), p("B/stuck.flac", 1), p("B/no.flac", 2))) { seen++ }
+            p("B/changed.flac", 50), p("B/stuck.flac", 1), p("B/no.flac", 2)), recheckMs = 1) { seen++ }
         assertEquals(listOf("A/1.flac", "A/2.flac"), r.deleted.map { it.path })
         assertEquals(listOf("A/gone.flac"), r.alreadyGone.map { it.path })
         assertEquals(setOf("B/changed.flac", "B/stuck.flac", "B/no.flac"), r.failed.map { it.first.path }.toSet())
         assertEquals(setOf("A/keep.flac", "B/changed.flac", "B/stuck.flac", "B/no.flac"), d.files.keys)
         assertEquals(6, seen)
+    }
+
+    @Test fun openFileGoesAwayAfterItIsReleased() {
+        // Like Samba: a deleted file is listed until its last reader closes it.
+        val fake = FakeDrive(mutableMapOf("A/x.aiff" to 5L), stubborn = setOf("A/x.aiff"))
+        var lists = 0
+        val d = object : DriveClient by fake {
+            override fun list(path: String): List<RemoteEntry> { if (++lists == 4) fake.files.clear(); return fake.list(path) }
+        }
+        var released = 0
+        val r = RejectDeleter.run(d, listOf(p("A/x.aiff", 5)), release = { assertEquals(0, fake.deletes); released++ }, recheckMs = 1)
+        assertEquals(1, r.deleted.size)
+        assertEquals(1, released)
     }
 
     @Test fun unreachableDriveKeepsEverything() {

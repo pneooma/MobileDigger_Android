@@ -74,7 +74,7 @@ private fun extractAudioProperties(musicFile: MusicFile?, context: Context): Aud
         }
         
         // Try to get actual channel count
-        val actualChannels = try {
+        val actualChannels = if (com.example.mobiledigger.file.drives.DriveProxy.isDriveAiff(musicFile.uri)) 2 else try {
             val extractor = android.media.MediaExtractor()
             extractor.setDataSource(context, musicFile.uri, emptyMap<String, String>())
             
@@ -140,6 +140,9 @@ fun SpectrogramPopupScreen(
     isGeneratingSpectrogram: Boolean = false,
     spectrogramProgress: Float = 0f,
     spectrogramInfo: com.example.mobiledigger.audio.SpectrogramInfo? = null,
+    /** Best loudness known (whole track if measured, else the analysed span). */
+    loudness: com.example.mobiledigger.audio.Loudness? = null,
+    measuringLoudness: Boolean = false,
     /** Re-analyse the first N seconds (longer span / whole track). */
     onAnalyze: (Int) -> Unit = {}
 ) {
@@ -244,7 +247,7 @@ fun SpectrogramPopupScreen(
                 }
                 Spacer(Modifier.height(12.dp))
 
-                // ---- stat tiles
+                // ---- stat tiles (2 × 2)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     val cutoff = info?.cutoffHz
                     SpekTile(
@@ -261,11 +264,21 @@ fun SpectrogramPopupScreen(
                         color = SpekText,
                         modifier = Modifier.weight(1f)
                     )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     SpekTile(
                         label = "ANALYZED",
                         value = formatClock(analyzed),
                         note = if (actualDuration > 0) "of ${formatClock(actualDuration / 1000f)}" else "from the start",
                         color = SpekText,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SpekTile(
+                        label = "LOUDNESS",
+                        value = loudness?.label ?: if (isLoading || measuringLoudness) "…" else "—",
+                        note = loudnessNote(loudness, measuringLoudness, isLoading),
+                        color = if (loudness != null) SpekText else SpekMuted,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -398,6 +411,15 @@ fun SpectrogramPopupScreen(
             }
         }
     }
+}
+
+/** "integrated · whole track · peak -0.3 dB", or what part it covers. */
+internal fun loudnessNote(l: com.example.mobiledigger.audio.Loudness?, measuring: Boolean, loading: Boolean): String = when {
+    l == null -> if (loading || measuring) "measuring" else "not measured"
+    else -> listOfNotNull(
+        if (l.wholeTrack) "whole track" else "first ${formatClock(l.seconds)}" + if (measuring) ", measuring all…" else "",
+        l.peakDb?.let { String.format(java.util.Locale.US, "peak %.1f dB", it) }
+    ).joinToString(" · ")
 }
 
 @Composable
@@ -547,6 +569,16 @@ fun SpectrogramPopupDialog(
 ) {
     var spectrogramBitmap by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
     var spectrogramInfo by remember { mutableStateOf<com.example.mobiledigger.audio.SpectrogramInfo?>(null) }
+    var wholeLoudness by remember(musicFile?.uri) { mutableStateOf(musicFile?.let { audioManager.cachedLoudness(it) }) }
+    var measuringLoudness by remember(musicFile?.uri) { mutableStateOf(false) }
+    // Whole-track loudness in the background (the spectrogram may cover only the first minutes)
+    LaunchedEffect(musicFile?.uri) {
+        val f = musicFile ?: return@LaunchedEffect
+        if (wholeLoudness != null) return@LaunchedEffect
+        measuringLoudness = true
+        try { audioManager.measureLoudness(f, budgetMs = 60_000)?.let { wholeLoudness = it } } finally { measuringLoudness = false }
+    }
+    val bestLoudness = wholeLoudness ?: spectrogramInfo?.loudness
     var isLoading by remember { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -602,6 +634,7 @@ fun SpectrogramPopupDialog(
                 } else {
                     // Method 2: MediaExtractor for AIF files and other formats
                     try {
+                        if (com.example.mobiledigger.file.drives.DriveProxy.isDriveAiff(musicFile?.uri)) throw java.io.IOException("AIFF isn't supported here")
                         val extractor = android.media.MediaExtractor()
                         musicFile?.uri?.let { uri ->
                             extractor.setDataSource(context, uri, emptyMap<String, String>())
@@ -652,6 +685,7 @@ fun SpectrogramPopupDialog(
                         musicFile = file0,
                         durationMs = actualDuration,
                         info = spectrogramInfo,
+                        loudness = bestLoudness,
                         metaBitrateKbps = props.bitrate,
                         fallbackSampleRate = props.sampleRate,
                         fallbackChannels = props.channels,
@@ -696,6 +730,8 @@ fun SpectrogramPopupDialog(
         isGeneratingSpectrogram = isGeneratingSpectrogram,
         spectrogramProgress = spectrogramProgress,
         spectrogramInfo = spectrogramInfo,
+        loudness = bestLoudness,
+        measuringLoudness = measuringLoudness && wholeLoudness == null,
         onAnalyze = { analyzeSeconds = it }
     )
 }

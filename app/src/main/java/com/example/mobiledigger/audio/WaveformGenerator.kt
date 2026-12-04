@@ -630,8 +630,9 @@ class WaveformGenerator(private val context: Context) {
      * Copy URI to a temporary file (needed for libvlc)
      */
     private fun copyUriToTempFile(uri: Uri): File? {
+        var created: File? = null
         return try {
-            val tempFile = File.createTempFile("aiff_temp_", ".aiff", context.cacheDir)
+            val tempFile = File.createTempFile("aiff_temp_", ".aiff", context.cacheDir).also { created = it }
             context.contentResolver.openInputStream(uri)?.use { input ->
                 tempFile.outputStream().use { output ->
                     input.copyTo(output)
@@ -639,6 +640,7 @@ class WaveformGenerator(private val context: Context) {
             }
             tempFile
         } catch (e: Exception) {
+            created?.delete()
             null
         }
     }

@@ -226,6 +226,8 @@ class MobileDiggerServerClient(private val drive: NetworkDrive) : DriveClient {
     )
     private fun rel(path: String) = if (path.startsWith("/library/files/")) path.removePrefix("/library/files/") else path.trim('/')
     override fun delete(path: String) = w().delete(rel(path))
+    override fun space(): Pair<Long, Long>? = runCatching { writer?.space() }.getOrNull()
+    override fun rename(path: String, newName: String): String = w().rename(rel(path), newName)
     override fun deleteFolder(path: String) = w().deleteFolder(rel(path))
     override fun mkdirs(path: String) = w().mkdirs(rel(path))
     override fun write(path: String, input: java.io.InputStream, length: Long) = w().write(rel(path), input, length)
@@ -300,6 +302,14 @@ class WebDavClient(private val drive: NetworkDrive) : DriveClient {
 
     override fun open(path: String, offset: Long): RemoteStream = try {
         Http.openRanged(req(path), offset, "File")
+    } catch (e: Exception) { throw Http.friendly(e, drive.address) }
+
+    override fun rename(path: String, newName: String): String = try {
+        val target = joinPath(path.trim('/').substringBeforeLast('/', ""), newName)
+        val r = req(path).header("Destination", req(target).build().url.toString()).header("Overwrite", "F")
+            .method("MOVE", null).build()
+        Http.client.newCall(r).execute().use { resp -> if (!resp.isSuccessful) Http.fail(resp, "Rename") }
+        target
     } catch (e: Exception) { throw Http.friendly(e, drive.address) }
 
     override fun delete(path: String) = try {

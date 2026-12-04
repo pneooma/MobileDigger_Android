@@ -31,6 +31,7 @@ object ResourceManager {
                 return@withContext null
             }
             
+            if (com.example.mobiledigger.file.drives.DriveProxy.isDriveAiff(uri)) return@withContext null
             retriever = MediaMetadataRetriever()
             
             // Add timeout and better error handling for setDataSource
@@ -70,6 +71,7 @@ object ResourceManager {
                 return@withContext null
             }
             
+            if (com.example.mobiledigger.file.drives.DriveProxy.isDriveAiff(uri)) return@withContext null
             extractor = MediaExtractor()
             
             // Add better error handling for setDataSource

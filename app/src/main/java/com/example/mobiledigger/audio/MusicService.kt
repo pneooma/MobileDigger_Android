@@ -418,7 +418,7 @@ class MusicService : MediaBrowserServiceCompat() {
         art = null
         val name = title
         artLoader.execute {
-            val bmp = try {
+            val bmp = if (com.example.mobiledigger.file.drives.DriveProxy.isDriveAiff(target)) null else try {
                 val r = android.media.MediaMetadataRetriever()
                 try {
                     if (target.scheme == "http" || target.scheme == "https") r.setDataSource(target.toString(), HashMap())

@@ -105,6 +105,17 @@ class SmbDriveClient(private val drive: NetworkDrive, private val root: String =
 
     override fun delete(path: String) = retrying { sh -> sh.rm(smbPath(path)) }
 
+    override fun space(): Pair<Long, Long>? = runCatching { retrying { sh -> sh.shareInformation.let { it.freeSpace to it.totalSpace } } }.getOrNull()
+
+    override fun rename(path: String, newName: String): String = retrying { sh ->
+        val target = joinPath(path.trim('/').substringBeforeLast('/', ""), newName)
+        sh.openFile(
+            smbPath(path), EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ), null,
+            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null
+        ).use { it.rename(smbPath(target), false) }
+        target
+    }
+
     override fun deleteFolder(path: String) = retrying { sh -> sh.rmdir(smbPath(path), true) }
 
     override fun mkdirs(path: String) = retrying { sh ->

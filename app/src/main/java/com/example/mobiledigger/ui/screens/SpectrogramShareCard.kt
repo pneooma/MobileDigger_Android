@@ -103,6 +103,7 @@ internal fun renderSpectrogramShareCard(
     musicFile: MusicFile,
     durationMs: Long,
     info: SpectrogramInfo?,
+    loudness: com.example.mobiledigger.audio.Loudness?,
     metaBitrateKbps: Int,
     fallbackSampleRate: Int,
     fallbackChannels: Int,
@@ -221,15 +222,17 @@ internal fun renderSpectrogramShareCard(
         else Tile("CUTOFF", "None", "no sharp high-cut", accent),
         Tile("BANDWIDTH", if (info != null) "≈ ${formatKhzLong(info.bandwidthHz)}" else "—", "of ${formatKhzLong(maxFreq)} max", text),
         Tile("ANALYZED", formatClock(analyzed),
-            if (durationMs > 0) "of ${formatClock(durationMs / 1000f)}" else "first ${AudioManager.SPECTROGRAM_MAX_SECONDS / 60} min", text)
+            if (durationMs > 0) "of ${formatClock(durationMs / 1000f)}" else "first ${AudioManager.SPECTROGRAM_MAX_SECONDS / 60} min", text),
+        Tile("LOUDNESS", loudness?.label ?: "—", loudnessNote(loudness, measuring = false, loading = false), if (loudness != null) text else muted)
     )
     val gap = 18f
-    val tileW = (inner - gap * 2) / 3
+    val tileW = (inner - gap) / 2
     val tileH = 150f
     val tLabel = tp(22f, muted, bold).apply { letterSpacing = 0.14f }
     val tNote = tp(24f, muted)
     tiles.forEachIndexed { i, t ->
-        val x = pad + i * (tileW + gap)
+        val x = pad + (i % 2) * (tileW + gap)
+        if (i == 2) y += tileH + gap
         val r = RectF(x, y, x + tileW, y + tileH)
         fill.color = panel; c.drawRoundRect(r, 22f, 22f, fill); c.drawRoundRect(r, 22f, 22f, line)
         fill.color = t.color; c.drawRoundRect(RectF(x + 22f, y + 24f, x + 30f, y + 48f), 4f, 4f, fill)

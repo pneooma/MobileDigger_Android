@@ -214,6 +214,59 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
     
+    /** Loudness of the playing track, once measured (after ~5 s of play, in the background). */
+    private val _currentLoudness = MutableStateFlow<Pair<Uri, com.example.mobiledigger.audio.Loudness>?>(null)
+    val currentLoudness: StateFlow<Pair<Uri, com.example.mobiledigger.audio.Loudness>?> = _currentLoudness.asStateFlow()
+    @Volatile private var loudnessFor: Uri? = null
+    /** Track whose loudness is being measured right now / couldn't be measured (for "…" / "n/a"). */
+    private val _loudnessMeasuring = MutableStateFlow<Uri?>(null)
+    val loudnessMeasuring: StateFlow<Uri?> = _loudnessMeasuring.asStateFlow()
+    private val _loudnessFailed = MutableStateFlow<Uri?>(null)
+    val loudnessFailed: StateFlow<Uri?> = _loudnessFailed.asStateFlow()
+    private var loudnessJob: Job? = null
+
+    val loudnessVersion: StateFlow<Int> get() = audioManager.loudnessVersion
+    fun loudnessOf(f: MusicFile): com.example.mobiledigger.audio.Loudness? = audioManager.cachedLoudness(f)
+
+    /**
+     * Measures every Liked track that has no LUFS yet, one at a time, in the background. Steps aside
+     * whenever the playing track is being measured; a track that can't be measured is not retried.
+     */
+    private var likedLoudnessJob: Job? = null
+    private val likedLoudnessTried = java.util.Collections.synchronizedSet(HashSet<String>())
+    private fun measureLikedLoudness() {
+        if (likedLoudnessJob?.isActive == true) return
+        likedLoudnessJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                if (_loudnessMeasuring.value != null) { delay(2_000); continue }
+                val next = _likedFiles.value.firstOrNull { f ->
+                    audioManager.cachedLoudness(f) == null && "${f.name}|${f.size}" !in likedLoudnessTried
+                } ?: break
+                val l = audioManager.measureLoudness(next, budgetMs = 60_000) { _loudnessMeasuring.value != null }
+                // Interrupted by the playing track: try it again later; otherwise don't retry
+                if (l == null && _loudnessMeasuring.value != null) continue
+                if (l == null) likedLoudnessTried += "${next.name}|${next.size}"
+            }
+        }
+    }
+
+    private fun maybeMeasureLoudness(positionMs: Long) {
+        val f = _currentPlayingFile.value ?: return
+        if (loudnessFor == f.uri) return
+        loudnessFor = f.uri
+        audioManager.cachedLoudness(f)?.let { _currentLoudness.value = f.uri to it; return }
+        loudnessJob?.cancel()
+        _loudnessMeasuring.value = f.uri
+        loudnessJob = viewModelScope.launch {
+            // Gives up after 45 s (slow network, very long file) or as soon as another track plays
+            val l = try {
+                audioManager.measureLoudness(f, budgetMs = 45_000) { _currentPlayingFile.value?.uri != f.uri }
+            } finally { if (_loudnessMeasuring.value == f.uri) _loudnessMeasuring.value = null }
+            if (l != null) _currentLoudness.value = f.uri to l
+            else if (_currentPlayingFile.value?.uri == f.uri) _loudnessFailed.value = f.uri
+        }
+    }
+
     private val _currentPosition = MutableStateFlow(0L)
     val currentPosition: StateFlow<Long> = _currentPosition.asStateFlow()
 
@@ -578,6 +631,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
     val playedButNotActioned: StateFlow<Set<Uri>> = _playedButNotActioned.asStateFlow()
     
     init {
+        fileManager.onDriveError = { msg -> _errorMessage.value = msg }
         // Settings → History shows where each sorted track came from, in readable form
         com.example.mobiledigger.util.SortHistory.describeLocation = { uri ->
             com.example.mobiledigger.ui.components.folderLocation(uri, _drives.value)?.let { loc ->
@@ -1838,6 +1892,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
     
 
     private fun extractBitrate(file: MusicFile): Int {
+        if (com.example.mobiledigger.file.drives.DriveProxy.isDriveAiff(file.uri)) return 0
         return try {
             val retriever = android.media.MediaMetadataRetriever()
             try {
@@ -2027,6 +2082,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
                             if (!suppressed) {
                                 // Skip while a recent seek is settling so we don't snap back.
                                 _currentPosition.value = audioManager.getCurrentPosition()
+                                maybeMeasureLoudness(_currentPosition.value)
                             }
                             _duration.value = audioManager.getDuration()
                             val dur = _duration.value
@@ -2193,7 +2249,94 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
     private val _driveBrowse = MutableStateFlow(DriveBrowseState())
     val driveBrowse: StateFlow<DriveBrowseState> = _driveBrowse.asStateFlow()
 
+    /** (free, total) bytes per drive id, filled in when the Drives page opens. */
+    private val _driveSpace = MutableStateFlow<Map<String, Pair<Long, Long>>>(emptyMap())
+    val driveSpace: StateFlow<Map<String, Pair<Long, Long>>> = _driveSpace.asStateFlow()
+
+    fun refreshDriveSpace() {
+        driveStore.all().filter { it.type.isNetwork }.forEach { d ->
+            viewModelScope.launch(Dispatchers.IO) {
+                val c = com.example.mobiledigger.file.drives.DriveClients.create(d)
+                try { c.space()?.let { _driveSpace.value = _driveSpace.value + (d.id to it) } } finally { runCatching { c.close() } }
+            }
+        }
+    }
+
+    /** Copy / move between drives (e.g. Diverse → Temporar on the same computer); null when idle. */
+    data class DriveMove(val label: String, val done: Int, val total: Int, val finished: Boolean = false)
+    private val _driveMove = MutableStateFlow<DriveMove?>(null)
+    val driveMove: StateFlow<DriveMove?> = _driveMove.asStateFlow()
+
+    /**
+     * Copies (or moves) [folder] of [src] into the top of [dst] as a folder of the same name. Each
+     * file is checked by size on [dst] before its original is deleted (move); a file already there
+     * with the same size is skipped. The emptied source folder is removed only if nothing is left.
+     */
+    fun transferBetweenDrives(
+        src: com.example.mobiledigger.file.drives.NetworkDrive, folder: String,
+        dst: com.example.mobiledigger.file.drives.NetworkDrive, move: Boolean
+    ) {
+        if (_driveMove.value?.finished == false) { _errorMessage.value = "Another copy between drives is still running"; return }
+        val name = folder.trim('/').substringAfterLast('/')
+        val label = "${if (move) "Moving" else "Copying"} “$name” to ${dst.name}"
+        viewModelScope.launch(Dispatchers.IO) {
+            val a = com.example.mobiledigger.file.drives.DriveClients.create(src)
+            val b = com.example.mobiledigger.file.drives.DriveClients.create(dst)
+            var failed = 0; var skipped = 0
+            try {
+                _driveMove.value = DriveMove(label, 0, 0)
+                val files = mutableListOf<com.example.mobiledigger.file.drives.RemoteEntry>()
+                fun walk(p: String, depth: Int) {
+                    if (depth > 20) return
+                    a.list(p).forEach { e -> if (e.isDir) walk(e.path, depth + 1) else if (e.name != ".DS_Store" && !e.name.startsWith("._")) files += e }
+                }
+                walk(folder.trim('/'), 0)
+                files.forEachIndexed { i, e ->
+                    _driveMove.value = DriveMove(label, i, files.size)
+                    val rel = e.path.trim('/').removePrefix(folder.trim('/')).trim('/')
+                    val target = com.example.mobiledigger.file.drives.joinPath(name, rel)
+                    val parent = target.substringBeforeLast('/', "")
+                    try {
+                        b.mkdirs(parent)
+                        val there = runCatching { b.list(parent).firstOrNull { it.name == e.name } }.getOrNull()
+                        if (there != null && there.size == e.size) skipped++
+                        else {
+                            a.open(e.path, 0).use { rs -> b.write(target, rs.input, e.size) }
+                            val ok = b.list(parent).firstOrNull { it.name == e.name }?.size == e.size
+                            if (!ok) { failed++; runCatching { b.delete(target) }; return@forEachIndexed }
+                        }
+                        if (move) { com.example.mobiledigger.file.drives.DriveProxy.release(src.id, e.path); a.delete(e.path) }
+                    } catch (ex: Exception) {
+                        failed++
+                        CrashLogger.log("MusicViewModel", "Drive-to-drive copy failed: ${e.path}", ex)
+                    }
+                }
+                if (move && failed == 0) runCatching {
+                    // Only junk left (macOS ._ files, .DS_Store, empty folders)?
+                    fun onlyJunk(p: String): Boolean = a.list(p).all { x -> if (x.isDir) onlyJunk(x.path) else x.name == ".DS_Store" || x.name.startsWith("._") }
+                    if (onlyJunk(folder.trim('/'))) a.deleteFolder(folder.trim('/'))
+                }
+                _driveMove.value = DriveMove(label, files.size, files.size, finished = true)
+                _errorMessage.value = "${if (move) "Moved" else "Copied"} ${files.size - failed - skipped} files to ${dst.name}" +
+                    (if (skipped > 0) ", $skipped were already there" else "") +
+                    (if (failed > 0) ". $failed failed and stayed where they were." else ".")
+            } catch (ex: Exception) {
+                _driveMove.value = DriveMove(label, 0, 0, finished = true)
+                _errorMessage.value = "Couldn't ${if (move) "move" else "copy"} “$name”: ${ex.message}"
+            } finally {
+                runCatching { a.close() }; runCatching { b.close() }
+                delay(4000); if (_driveMove.value?.finished == true) _driveMove.value = null
+            }
+        }
+    }
+
     fun refreshDrives() {
+        // A music server with write access but no login for it: reuse the shared-folder login of the same computer
+        driveStore.all().filter { it.type == com.example.mobiledigger.file.drives.DriveType.MOBILEDIGGER && it.writeShare.isNotBlank() && it.writeUser.isBlank() }
+            .forEach { d ->
+                com.example.mobiledigger.file.drives.DriveLogins.smb(driveStore.all(), listOf(com.example.mobiledigger.file.drives.DriveLogins.hostOf(d.address)))
+                    ?.let { (u, p) -> driveStore.save(d.copy(writeUser = u, writePassword = p)); com.example.mobiledigger.file.drives.DriveProxy.invalidate(d.id) }
+            }
         _drives.value = driveStore.all()
         _activeDriveId.value = driveStore.activeId()
     }
@@ -2645,7 +2788,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
 
                 // 2) Copy the original bytes (content://, file:// or a network drive via the local DriveProxy)
                 val scheme = currentFile.uri.scheme?.lowercase()
-                val input = if (scheme == "http" || scheme == "https") {
+                val onDrive = com.example.mobiledigger.file.drives.DriveProxy.parse(currentFile.uri)
+                if (onDrive != null) _errorMessage.value = "Getting “${currentFile.name}” from the drive to share…"
+                var driveClient: com.example.mobiledigger.file.drives.DriveClient? = null
+                val input = if (onDrive != null) {
+                    // Straight from the drive (not through the player's local server)
+                    val drive = driveStore.get(onDrive.first) ?: throw java.io.IOException("Its drive is no longer saved")
+                    val c = com.example.mobiledigger.file.drives.DriveClients.create(drive).also { driveClient = it }
+                    c.open(onDrive.second, 0).input
+                } else if (scheme == "http" || scheme == "https") {
                     val conn = java.net.URL(currentFile.uri.toString()).openConnection() as java.net.HttpURLConnection
                     conn.connectTimeout = 10_000
                     conn.readTimeout = 30_000
@@ -2653,7 +2804,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
                 } else {
                     context.contentResolver.openInputStream(currentFile.uri)
                 } ?: throw java.io.IOException("Cannot open $originalName")
-                input.use { inp -> FileOutputStream(outFile).use { out -> inp.copyTo(out, 1 shl 16) } }
+                try { input.use { inp -> FileOutputStream(outFile).use { out -> inp.copyTo(out, 1 shl 16) } } }
+                finally { driveClient?.let { c -> runCatching { c.close() } } }
                 CrashLogger.log("MusicViewModel", "Share copy ready: ${outFile.absolutePath} (${outFile.length()} bytes)")
 
                 // 3) URI whose ContentResolver type is application/octet-stream
@@ -3165,15 +3317,30 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
             // they used to land in the results root, outside the app's view.
             val moved = mutableMapOf<Uri, MusicFile>()
             var failed = 0
+            val (onDrives, local) = filesToMove.partition { com.example.mobiledigger.file.drives.DriveProxy.isDriveUri(it.uri) }
+            fun done(f: MusicFile, m: MusicFile?) {
+                if (m != null) moved[f.uri] = m.copy(sourcePlaylist = PlaylistTab.LIKED, subfolder = subfolderName) else failed++
+            }
             fileOperationMutex.withLock {
-                filesToMove.forEach { f ->
-                    val m = if (fileManager.isLocalMovable(f.uri)) fileManager.moveToLikedFolder(f, subfolderName) else null
-                    if (m != null) moved[f.uri] = m.copy(sourcePlaylist = PlaylistTab.LIKED, subfolder = subfolderName) else failed++
-                }
+                local.forEach { f -> done(f, if (fileManager.isLocalMovable(f.uri)) fileManager.moveToLikedFolder(f, subfolderName) else null) }
+            }
+            if (onDrives.isNotEmpty()) {
+                // Downloads: leave selection mode now, show progress, and let other sorting go on.
+                withContext(Dispatchers.Main) { _selectedIndices.value = emptySet(); _isMultiSelectionMode.value = false }
+                try {
+                    onDrives.forEachIndexed { i, f ->
+                        _rejectListenedProgress.value = BulkSortProgress(i, onDrives.size, toLiked = true)
+                        if (copyingFromDrive.add(f.uri)) try { done(f, fileManager.moveToLikedFolder(f, subfolderName)) }
+                            finally { copyingFromDrive.remove(f.uri) }
+                    }
+                    _rejectListenedProgress.value = BulkSortProgress(onDrives.size, onDrives.size, toLiked = true)
+                } finally { viewModelScope.launch { finishBulkProgress() } }
             }
             withContext(Dispatchers.Main) {
-                _selectedIndices.value = emptySet()
-                _isMultiSelectionMode.value = false
+                if (onDrives.isEmpty()) {
+                    _selectedIndices.value = emptySet()
+                    _isMultiSelectionMode.value = false
+                }
                 if (moved.isNotEmpty()) {
                     addToSubfolderHistory(subfolderName)
                     updateSubfolderInfo()
@@ -3551,6 +3718,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
                         val sortedLikedFiles = likedFiles.map { it.copy(sourcePlaylist = PlaylistTab.LIKED) }
                             .sortedByDescending { it.dateAdded }
                         _likedFiles.value = sortedLikedFiles
+                        measureLikedLoudness()
                         CrashLogger.log("MusicViewModel", "Updated liked files StateFlow with ${sortedLikedFiles.size} files (sorted by dateAdded)")
                     }
                 } catch (e: Exception) {
@@ -3990,6 +4158,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
         }
     }
 
+    /** Drive tracks being downloaded into a Liked folder right now. */
+    private val copyingFromDrive: MutableSet<Uri> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     /**
      * Moves the playing track into Liked/[subfolderName] (Liked root when null). Works even when
      * the track was already liked, renamed or moved to another folder: it is first looked up where
@@ -4001,24 +4172,33 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
             _errorMessage.value = "No file is currently playing"
             return
         }
-        if (!fileManager.isLocalMovable(start.uri)) {
-            _errorMessage.value = "Network tracks can't be moved to a folder"
+        val label = subfolderName ?: "Liked"
+        val onDrive = com.example.mobiledigger.file.drives.DriveProxy.isDriveUri(start.uri)
+        if (!onDrive && !fileManager.isLocalMovable(start.uri)) {
+            _errorMessage.value = "This track can't be moved to a folder"
             return
         }
-        val label = subfolderName ?: "Liked"
+        if (onDrive && !copyingFromDrive.add(start.uri)) {
+            _errorMessage.value = "Already copying '${start.name}'"
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (fileManager.getDestinationFolder() == null) {
                     withContext(Dispatchers.Main) { _errorMessage.value = "No destination folder selected" }
                     return@launch
                 }
-                val moved = fileOperationMutex.withLock {
+                val moved = if (onDrive) {
+                    // A download takes seconds: don't hold up the sorting of other tracks meanwhile.
+                    _errorMessage.value = "Copying '${start.name}' to '$label'…"
+                    fileManager.moveToLikedFolder(start, subfolderName)?.let { start to it }
+                } else fileOperationMutex.withLock {
                     val now = fileManager.locate(start) ?: return@withLock null
                     fileManager.moveToLikedFolder(now, subfolderName)?.let { now to it }
                 }
                 withContext(Dispatchers.Main) {
                     if (moved == null) {
-                        _errorMessage.value = "Couldn't move '${start.name}' to '$label'"
+                        _errorMessage.value = "Couldn't ${if (onDrive) "copy" else "move"} '${start.name}' to '$label'"
                         return@withContext
                     }
                     val (from, to) = moved
@@ -4027,11 +4207,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
                     updateSubfolderInfo()
                     applyMovedToLiked(mapOf(start.uri to newFile, from.uri to newFile))
                     onMoved?.invoke(listOf(newFile))
-                    _errorMessage.value = "Moved '${newFile.name}' to '$label'"
+                    _errorMessage.value = "${if (onDrive) "Copied" else "Moved"} '${newFile.name}' to '$label'"
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { _errorMessage.value = "Error moving file: ${e.message}" }
                 CrashLogger.log("MusicViewModel", "Error moving file to $label", e)
+            } finally {
+                copyingFromDrive.remove(start.uri)
             }
         }
     }

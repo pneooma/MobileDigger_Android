@@ -60,7 +60,9 @@ internal fun FindDrivesPage(
     drives: List<NetworkDrive>,
     onBack: () -> Unit,
     onConnect: (ConnectTarget) -> Unit,
-    onManual: () -> Unit
+    onManual: () -> Unit,
+    /** A drive that is already saved: open it instead of adding it again. */
+    onOpenSaved: (NetworkDrive) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scanner = remember { DriveScanner(context.applicationContext) }
@@ -83,10 +85,17 @@ internal fun FindDrivesPage(
             s.type == type && st.devices.none { hostOf(s.address) in it.addresses } &&
                 !st.scanning && hostOf(s.address) !in d.addresses
         }
+        // A login saved for any service on this computer is reused, so it doesn't ask again.
+        val base = fixing?.copy(address = address) ?: NetworkDrive(name = d.title, type = type, address = address)
+        val withLogin = when (type) {
+            DriveType.SMB -> if (base.username.isNotBlank()) base else com.example.mobiledigger.file.drives.DriveLogins.smb(drives, d.addresses)
+                ?.let { (u, p) -> base.copy(username = u, password = p) } ?: base
+            DriveType.MOBILEDIGGER -> if (base.password.isNotBlank()) base else com.example.mobiledigger.file.drives.DriveLogins.server(drives, d.addresses)
+                ?.let { base.copy(password = it) } ?: base
+            else -> base
+        }
         return ConnectTarget(
-            deviceName = d.title,
-            drive = fixing?.copy(address = address)
-                ?: NetworkDrive(name = d.title, type = type, address = address),
+            deviceName = d.title, drive = withLogin,
             needsPassword = needsPassword, replaceable = replaceable, fixing = fixing
         )
     }
@@ -143,15 +152,23 @@ internal fun FindDrivesPage(
                     )
                     Spacer(Modifier.height(4.dp))
                     val server = d.server
+                    val savedServer = if (fixing == null) known.firstOrNull { it.type == DriveType.MOBILEDIGGER } else null
                     if (server != null && (fixing == null || fixing.type == DriveType.MOBILEDIGGER)) ServiceRow(
                         driveIcon(DriveType.MOBILEDIGGER), "Music library",
-                        if (server.needsPassword) "MobileDigger server · needs its password" else "MobileDigger server"
+                        when {
+                            savedServer != null -> "Saved as ${savedServer.name} · tap to open"
+                            server.needsPassword && com.example.mobiledigger.file.drives.DriveLogins.server(drives, d.addresses) != null -> "MobileDigger server · password saved"
+                            server.needsPassword -> "MobileDigger server · needs its password"
+                            else -> "MobileDigger server"
+                        }
                     ) {
+                        if (savedServer != null) { onOpenSaved(savedServer); return@ServiceRow }
                         onConnect(target(d, DriveType.MOBILEDIGGER,
                             "${d.host}:${server.address.substringAfterLast(':')}", server.needsPassword))
                     }
                     if (d.smb && (fixing == null || fixing.type == DriveType.SMB)) ServiceRow(
-                        driveIcon(DriveType.SMB), "Shared folders", "Pick from the folders it shares"
+                        driveIcon(DriveType.SMB), "Shared folders",
+                        if (com.example.mobiledigger.file.drives.DriveLogins.smb(drives, d.addresses) != null) "Login saved · pick a folder" else "Pick from the folders it shares"
                     ) { onConnect(target(d, DriveType.SMB, d.host, false)) }
                     val dav = d.webdav
                     if (dav != null && (fixing == null || fixing.type == DriveType.WEBDAV)) ServiceRow(
@@ -212,7 +229,8 @@ internal fun ConnectDrivePage(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var shares by remember { mutableStateOf<List<String>?>(null) }
-    var askLogin by remember { mutableStateOf(type != DriveType.SMB && target.needsPassword) }
+    // A saved login is tried first; the form only shows if it doesn't work.
+    var askLogin by remember { mutableStateOf(type != DriveType.SMB && target.needsPassword && target.drive.password.isEmpty()) }
     var replace by remember { mutableStateOf(target.replaceable.firstOrNull()) }
     /** Server answered but its saved write share didn't. */
     var writeProblem by remember { mutableStateOf<Pair<NetworkDrive, String>?>(null) }
@@ -261,7 +279,7 @@ internal fun ConnectDrivePage(
         }
     }
     // Nothing to ask? Go straight ahead (guest shares, open servers, saved logins).
-    LaunchedEffect(Unit) { if (type == DriveType.SMB || !target.needsPassword) connect() }
+    LaunchedEffect(Unit) { if (type == DriveType.SMB || !target.needsPassword || pass.isNotEmpty()) connect() }
 
     Column(Modifier.fillMaxWidth()) {
         PageHeader(target.fixing?.name ?: target.deviceName, target.drive.address, onBack, null)

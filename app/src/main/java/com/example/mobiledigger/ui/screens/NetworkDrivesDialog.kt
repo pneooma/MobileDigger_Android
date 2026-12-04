@@ -110,13 +110,15 @@ fun NetworkDrivesDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                         onEdit = { page = DrivesPage.Edit(it) },
                         onOpen = { d -> viewModel.browseDrive(d, d.folder); page = DrivesPage.Browse(d) },
                         onDelete = { viewModel.deleteDrive(it.id) },
+                        onFind = { page = DrivesPage.Find(it) },
                         onDisconnect = { viewModel.disconnectDrive() }
                     )
                     is DrivesPage.Find -> FindDrivesPage(
                         fixing = p.fixing, drives = drives,
                         onBack = { page = DrivesPage.List },
                         onConnect = { page = DrivesPage.Connect(it) },
-                        onManual = { page = DrivesPage.Edit(p.fixing) }
+                        onManual = { page = DrivesPage.Edit(p.fixing) },
+                        onOpenSaved = { d -> viewModel.browseDrive(d, d.folder); page = DrivesPage.Browse(d) }
                     )
                     is DrivesPage.Connect -> ConnectDrivePage(
                         target = p.target, viewModel = viewModel,
@@ -171,7 +173,7 @@ internal fun PageHeader(title: String, subtitle: String?, onBack: (() -> Unit)?,
 
 /** Removable volumes plugged in right now; updates live as drives are plugged in or pulled out. */
 @Composable
-private fun rememberAttachedVolumes(): List<AttachedVolume> {
+internal fun rememberAttachedVolumes(): List<AttachedVolume> {
     val context = LocalContext.current
     var vols by remember { mutableStateOf(UsbDrives.attached(context)) }
     DisposableEffect(Unit) {
@@ -204,8 +206,18 @@ private fun DriveListPage(
     onEdit: (NetworkDrive) -> Unit,
     onOpen: (NetworkDrive) -> Unit,
     onDelete: (NetworkDrive) -> Unit,
+    onFind: (NetworkDrive) -> Unit,
     onDisconnect: () -> Unit
 ) {
+    // Live status: a quick knock on each saved network drive (no login, ~1.5 s at most)
+    val online = remember { mutableStateMapOf<String, Boolean>() }
+    val space by viewModel.driveSpace.collectAsState()
+    LaunchedEffect(drives) {
+        viewModel.refreshDriveSpace()
+        drives.filter { it.type.isNetwork }.forEach { d ->
+            launch(kotlinx.coroutines.Dispatchers.IO) { online[d.id] = com.example.mobiledigger.file.drives.DriveLogins.reachable(d) }
+        }
+    }
     val context = LocalContext.current
     var confirmDelete by remember { mutableStateOf<NetworkDrive?>(null) }
     val attached = rememberAttachedVolumes()
@@ -231,6 +243,8 @@ private fun DriveListPage(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            item { SectionLabel("This phone") }
+            item { PhoneStorageCard() }
             item { SectionLabel("Plugged into the phone") }
             if (attached.isEmpty()) item {
                 HintCard(
@@ -264,7 +278,9 @@ private fun DriveListPage(
                 HintCard(Icons.Default.Router, "No network drives yet", "Tap “Add a network drive” and the app looks for computers, NAS boxes and music servers on your Wi-Fi.")
             }
             items(network, key = { it.id }) { d ->
-                DriveCard(d, d.id == activeId, onOpen = { onOpen(d) }, onEdit = { onEdit(d) }, onDelete = { confirmDelete = d })
+                DriveCard(d, d.id == activeId, online[d.id], space[d.id],
+                    onOpen = { if (online[d.id] == false) onFind(d) else onOpen(d) },
+                    onEdit = { onEdit(d) }, onDelete = { confirmDelete = d })
             }
         }
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -292,6 +308,40 @@ private fun DriveListPage(
             confirmButton = { TextButton(onClick = { onDelete(d); confirmDelete = null }) { Text(if (usb) "Forget" else "Remove") } },
             dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } }
         )
+    }
+}
+
+/** The phone's own storage: free / total, same look as the drive cards. */
+@Composable
+private fun PhoneStorageCard() {
+    val stat = remember {
+        runCatching { android.os.StatFs(android.os.Environment.getExternalStorageDirectory().path) }.getOrNull()
+    }
+    val free = stat?.availableBytes ?: return
+    val total = stat.totalBytes.takeIf { it > 0 } ?: return
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerLow).padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(46.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.secondaryContainer),
+            contentAlignment = Alignment.Center
+        ) { Icon(Icons.Default.PhoneAndroid, null, tint = MaterialTheme.colorScheme.onSecondaryContainer) }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text("Phone storage", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(
+                progress = { ((total - free).toFloat() / total).coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50)),
+                color = if (free < total / 10) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+            )
+            Text("${TransferManager.fmt(free)} free of ${TransferManager.fmt(total)}",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -398,7 +448,7 @@ private fun UsbCard(
 }
 
 @Composable
-private fun DriveCard(d: NetworkDrive, active: Boolean, onOpen: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
+private fun DriveCard(d: NetworkDrive, active: Boolean, online: Boolean?, space: Pair<Long, Long>?, onOpen: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
     val border = if (active) BorderStroke(1.5.dp, OkGreen) else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     OutlinedCard(
         onClick = onOpen,
@@ -425,9 +475,32 @@ private fun DriveCard(d: NetworkDrive, active: Boolean, onOpen: () -> Unit, onEd
                             modifier = Modifier.border(1.dp, OkGreen, RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 1.dp))
                     }
                 }
-                Text(d.type.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(when (online) {
+                        true -> OkGreen; false -> MaterialTheme.colorScheme.error; null -> MaterialTheme.colorScheme.outline
+                    }))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        when (online) { true -> "Online"; false -> "Offline · tap to find it"; null -> "Checking…" } + " · " + d.type.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (online == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
+                }
                 Text(d.displayAddress, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
+                space?.let { (free, total) ->
+                    if (total > 0) {
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            progress = { ((total - free).toFloat() / total).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50)),
+                            color = if (free < total / 10) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                        )
+                        Text("${TransferManager.fmt(free)} free of ${TransferManager.fmt(total)}",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 if (d.folder.isNotBlank()) {
                     Text("Folder: /${d.folder}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -734,6 +807,8 @@ private fun DriveBrowsePage(
     val st by viewModel.driveBrowse.collectAsState()
     val path = st.path
     var showTransfer by remember { mutableStateOf(false) }
+    var showToDrive by remember { mutableStateOf(false) }
+    val driveMove by viewModel.driveMove.collectAsState()
     val crumbs = if (path.isBlank()) emptyList() else path.split('/')
 
     Column(Modifier.fillMaxWidth()) {
@@ -826,7 +901,55 @@ private fun DriveBrowsePage(
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            if (path.isNotBlank() && drive.type.isNetwork) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { showToDrive = true },
+                    enabled = !st.loading && st.error == null && driveMove?.finished != false,
+                    modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(16.dp)
+                ) {
+                    Icon(Icons.Default.DriveFileMove, null); Spacer(Modifier.width(8.dp))
+                    Text("Copy or move “${path.substringAfterLast('/')}” to another drive…", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            driveMove?.let { m ->
+                Spacer(Modifier.height(8.dp))
+                Text(if (m.finished) "${m.label}: done" else if (m.total == 0) "${m.label}: listing files…" else "${m.label}: ${m.done}/${m.total}",
+                    style = MaterialTheme.typography.bodySmall)
+                if (!m.finished) LinearProgressIndicator(
+                    progress = { if (m.total == 0) 0f else m.done.toFloat() / m.total },
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                )
+            }
         }
+    }
+    if (showToDrive) {
+        val targets = viewModel.drives.collectAsState().value.filter { it.id != drive.id && it.type != DriveType.MOBILEDIGGER || (it.type == DriveType.MOBILEDIGGER && it.writeShare.isNotBlank() && it.id != drive.id) }
+        var move by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showToDrive = false },
+            title = { Text("Copy “${path.substringAfterLast('/')}” to…") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(checked = move, onCheckedChange = { move = it }); Spacer(Modifier.width(10.dp))
+                        Text(if (move) "Move: each file is removed here once it's safely there" else "Copy: the originals stay here",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (targets.isEmpty()) Text("No other drive to copy to. Add one under Drives.")
+                    targets.forEach { t ->
+                        ListItem(
+                            headlineContent = { Text(t.name) },
+                            supportingContent = { Text("into a folder “${path.substringAfterLast('/')}” at its top") },
+                            leadingContent = { Icon(driveIcon(t.type), null) },
+                            modifier = Modifier.clickable { showToDrive = false; viewModel.transferBetweenDrives(drive, path, t, move) }
+                        )
+                    }
+                }
+            },
+            confirmButton = {}, dismissButton = { TextButton(onClick = { showToDrive = false }) { Text("Cancel") } }
+        )
     }
     if (showTransfer) {
         TransferSetupDialog(drive = drive, folder = path, viewModel = viewModel, onDismiss = { showTransfer = false })

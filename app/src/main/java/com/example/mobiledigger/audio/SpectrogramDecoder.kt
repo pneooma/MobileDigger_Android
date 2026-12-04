@@ -103,6 +103,10 @@ class SpectrogramDecoder(
      */
     fun decode(
         uri: Uri, deadlineMs: Long, seconds: Int = maxSeconds, sink: MonoSink? = null,
+        /** Also measures loudness on the real channels (before the mono downmix). */
+        meter: LoudnessMeter? = null,
+        /** Checked like the deadline: true = stop now. */
+        stop: () -> Boolean = { false },
         onProgress: (Float) -> Unit = {}
     ): DecodedAudio? {
         val t0 = SystemClock.elapsedRealtime()
@@ -114,12 +118,15 @@ class SpectrogramDecoder(
             override fun accept(block: ShortArray, count: Int) { pushed = true; s.accept(block, count) }
         } }
         val direct = try {
-            decodePcmContainer(uri, deadlineMs, seconds, guarded, onProgress)
+            decodePcmContainer(uri, deadlineMs, seconds, guarded, meter, stop, onProgress)
         } catch (e: Exception) {
             CrashLogger.log(tag, "Direct PCM parse failed, falling back to MediaCodec", e)
             null
         }
-        val result = direct ?: if (pushed) null else decodeWithMediaCodec(uri, deadlineMs, seconds, sink, onProgress)
+        val result = direct ?: if (pushed) null else {
+            meter?.reset()
+            decodeWithMediaCodec(uri, deadlineMs, seconds, sink, meter, stop, onProgress)
+        }
         CrashLogger.log(
             tag,
             "Decoded ${result?.frames ?: 0} mono samples @ ${result?.sampleRate} Hz " +
@@ -149,15 +156,19 @@ class SpectrogramDecoder(
 
     // ---------------------------------------------------------------- WAV / AIFF
 
-    private fun decodePcmContainer(uri: Uri, deadlineMs: Long, seconds: Int, sink: MonoSink?, onProgress: (Float) -> Unit): DecodedAudio? {
+    private fun decodePcmContainer(
+        uri: Uri, deadlineMs: Long, seconds: Int, sink: MonoSink?, meter: LoudnessMeter?, stop: () -> Boolean, onProgress: (Float) -> Unit
+    ): DecodedAudio? {
         val raw = openStream(uri) ?: return null
-        val reader = PcmContainerReader(seconds)
+        val reader = PcmContainerReader(seconds, stop = stop).also { it.meter = meter }
         return raw.use { if (sink == null) reader.read(it, deadlineMs, onProgress) else reader.stream(it, deadlineMs, sink, onProgress) }
     }
 
     // ---------------------------------------------------------------- MediaCodec
 
-    private fun decodeWithMediaCodec(uri: Uri, deadlineMs: Long, seconds: Int, sink: MonoSink?, onProgress: (Float) -> Unit): DecodedAudio? {
+    private fun decodeWithMediaCodec(
+        uri: Uri, deadlineMs: Long, seconds: Int, sink: MonoSink?, meter: LoudnessMeter?, stop: () -> Boolean, onProgress: (Float) -> Unit
+    ): DecodedAudio? {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -195,7 +206,7 @@ class SpectrogramDecoder(
             var outputDone = false
 
             while (!outputDone && !out.isFull) {
-                if (SystemClock.elapsedRealtime() > deadlineMs) {
+                if (SystemClock.elapsedRealtime() > deadlineMs || stop()) {
                     CrashLogger.log(tag, "MediaCodec decode hit deadline at ${out.frames} samples")
                     break
                 }
@@ -220,7 +231,8 @@ class SpectrogramDecoder(
                         ob.position(info.offset)
                         ob.limit(info.offset + info.size)
                         ob.order(ByteOrder.nativeOrder())
-                        downmixInto(ob, encoding, channels, out)
+                        meter?.begin(sampleRate, channels)
+                        downmixInto(ob, encoding, channels, out, meter)
                     }
                     codec.releaseOutputBuffer(outIdx, false)
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
@@ -267,14 +279,15 @@ class SpectrogramDecoder(
     }
 
     /** Downmixes one decoder output buffer into [out]. */
-    private fun downmixInto(ob: java.nio.ByteBuffer, encoding: Int, channels: Int, out: MonoOut) {
+    private fun downmixInto(ob: java.nio.ByteBuffer, encoding: Int, channels: Int, out: MonoOut, m: LoudnessMeter?) {
         when (encoding) {
             AudioFormat.ENCODING_PCM_FLOAT -> {
                 val fb = ob.asFloatBuffer()
                 val frames = fb.remaining() / channels
                 for (f in 0 until frames) {
                     var sum = 0f
-                    for (c in 0 until channels) sum += fb.get()
+                    for (c in 0 until channels) { val v = fb.get(); sum += v; m?.sample(v) }
+                    m?.endFrame()
                     if (!out.put((sum / channels * 32767f).toInt())) return
                 }
             }
@@ -283,7 +296,8 @@ class SpectrogramDecoder(
                 val frames = ib.remaining() / channels
                 for (f in 0 until frames) {
                     var sum = 0L
-                    for (c in 0 until channels) sum += ib.get()
+                    for (c in 0 until channels) { val v = ib.get(); sum += v; m?.sample(v / 2147483648f) }
+                    m?.endFrame()
                     if (!out.put(((sum / channels) shr 16).toInt())) return
                 }
             }
@@ -295,8 +309,11 @@ class SpectrogramDecoder(
                         val b0 = ob.get().toInt() and 0xFF
                         val b1 = ob.get().toInt() and 0xFF
                         val b2 = ob.get().toInt()
-                        sum += (b2 shl 16) or (b1 shl 8) or b0
+                        val v = (b2 shl 16) or (b1 shl 8) or b0
+                        sum += v
+                        m?.sample(v / 8388608f)
                     }
+                    m?.endFrame()
                     if (!out.put((sum / channels) shr 8)) return
                 }
             }
@@ -304,7 +321,8 @@ class SpectrogramDecoder(
                 val frames = ob.remaining() / channels
                 for (f in 0 until frames) {
                     var sum = 0
-                    for (c in 0 until channels) sum += (ob.get().toInt() and 0xFF) - 128
+                    for (c in 0 until channels) { val v = (ob.get().toInt() and 0xFF) - 128; sum += v; m?.sample(v / 128f) }
+                    m?.endFrame()
                     if (!out.put((sum / channels) shl 8)) return
                 }
             }
@@ -313,7 +331,8 @@ class SpectrogramDecoder(
                 val frames = sb.remaining() / channels
                 for (f in 0 until frames) {
                     var sum = 0
-                    for (c in 0 until channels) sum += sb.get()
+                    for (c in 0 until channels) { val v = sb.get(); sum += v; m?.sample(v / 32768f) }
+                    m?.endFrame()
                     if (!out.put(sum / channels)) return
                 }
             }
@@ -329,9 +348,13 @@ class SpectrogramDecoder(
 class PcmContainerReader(
     private val maxSeconds: Int,
     private val now: () -> Long = { SystemClock.elapsedRealtime() },
+    private val stop: () -> Boolean = { false },
     private val log: (String) -> Unit = { CrashLogger.log("PcmContainerReader", it) }
 ) {
     private val tag = "PcmContainerReader"
+
+    /** Also measures loudness on the real channels, when set. */
+    var meter: LoudnessMeter? = null
 
     /** Where samples go; null = collect into DecodedAudio.mono. */
     private var target: MonoSink? = null
@@ -496,8 +519,10 @@ class PcmContainerReader(
         var written = 0L
         var carry = 0
         var lastReport = 0L
+        val m = meter
+        m?.begin(sampleRate, channels)
         while (written < total) {
-            if (now() > deadlineMs) {
+            if (now() > deadlineMs || stop()) {
                 log("PCM read hit deadline at $written/$total frames")
                 break
             }
@@ -538,8 +563,10 @@ class PcmContainerReader(
                         ((v shl intShift) shr intShift) * intScale
                     }
                     sum += s
+                    m?.sample(s)
                     p += bps
                 }
+                m?.endFrame()
                 val mono = (sum / channels * 32767f).toInt().coerceIn(-32768, 32767)
                 out.put(mono); written++
             }

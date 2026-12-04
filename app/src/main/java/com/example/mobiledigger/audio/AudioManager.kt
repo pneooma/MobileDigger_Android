@@ -1,5 +1,7 @@
 package com.example.mobiledigger.audio
 
+import kotlinx.coroutines.sync.withLock
+
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -174,6 +176,81 @@ class AudioManager(private val context: Context) {
     private val spectrogramInfoCache = Collections.synchronizedMap(HashMap<String, SpectrogramInfo>())
     @Volatile private var pendingInfo: SpectrogramInfo? = null
     @Volatile private var lastFftInfo: Pair<Int, SpectrumStats.Cutoff>? = null // (maxFreqHz, cutoff)
+
+    // ---- Loudness (LUFS): measured while decoding, cached by name + size (survives moves) ----
+    // Whole-track results are kept on disk (one short line each), so a track keeps its LUFS after
+    // a restart and after it's liked / moved (same name + size).
+    private val loudnessCache: MutableMap<String, Loudness> by lazy {
+        val m = Collections.synchronizedMap(HashMap<String, Loudness>())
+        runCatching {
+            loudnessFile.takeIf { it.exists() }?.forEachLine { l ->
+                val p = l.split('\t')
+                if (p.size >= 4) {
+                    val lufs = p[1].toDoubleOrNull() ?: return@forEachLine
+                    m[p[0]] = Loudness(lufs, p[2].toDoubleOrNull(), p[3].toFloatOrNull() ?: 0f, wholeTrack = true)
+                }
+            }
+        }.onFailure { CrashLogger.log("AudioManager", "Couldn't read saved loudness", it) }
+        m
+    }
+    private val loudnessFile by lazy { java.io.File(context.filesDir, "loudness.tsv") }
+
+    /** Bumps whenever a new loudness is known (rows showing LUFS refresh on it). */
+    private val _loudnessVersion = MutableStateFlow(0)
+    val loudnessVersion: StateFlow<Int> = _loudnessVersion.asStateFlow()
+
+    private fun rememberLoudness(key: String, l: Loudness) {
+        if (!l.wholeTrack || loudnessCache[key] == l) return
+        loudnessCache[key] = l
+        _loudnessVersion.value++
+        runCatching {
+            synchronized(loudnessFile) {
+                loudnessFile.appendText("${key.replace('\t', ' ').replace('\n', ' ')}\t${l.lufs}\t${l.peakDb ?: ""}\t${l.seconds}\n")
+            }
+        }.onFailure { CrashLogger.log("AudioManager", "Couldn't save loudness", it) }
+    }
+    private val loudnessMutex = kotlinx.coroutines.sync.Mutex()
+    private fun loudnessKey(f: MusicFile) = "${f.name}|${f.size}"
+
+    /** Whole-track loudness measured earlier, or null. */
+    fun cachedLoudness(f: MusicFile): Loudness? = loudnessCache[loudnessKey(f)]?.takeIf { it.wholeTrack }
+
+    /**
+     * Loudness of the whole track: decoded once, start to end, at low priority, keeping only one
+     * number per 100 ms. Gives up (null) after [budgetMs], when [stop] says so, or for huge files,
+     * so it never weighs on playback. One measurement at a time.
+     */
+    suspend fun measureLoudness(f: MusicFile, budgetMs: Long = 30_000, stop: () -> Boolean = { false }): Loudness? {
+        cachedLoudness(f)?.let { return it }
+        if (f.size > 700L * 1024 * 1024) return null
+        return loudnessMutex.withLock {
+            cachedLoudness(f)?.let { return@withLock it }
+            if (stop()) return@withLock null
+            withContext(Dispatchers.IO) {
+                val prio = android.os.Process.getThreadPriority(android.os.Process.myTid())
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+                try {
+                    val t0 = android.os.SystemClock.elapsedRealtime()
+                    val deadline = t0 + budgetMs
+                    val meter = LoudnessMeter()
+                    val noSamples = object : MonoSink { override fun accept(block: ShortArray, count: Int) {} }
+                    val d = spectrogramDecoder.decode(f.uri, deadline, SPECTROGRAM_LIMIT_SECONDS, noSamples, meter, stop) ?: return@withContext null
+                    val took = android.os.SystemClock.elapsedRealtime() - t0
+                    val seconds = meter.frames / d.sampleRate.toFloat()
+                    val complete = !stop() && took < budgetMs && seconds < SPECTROGRAM_LIMIT_SECONDS - 1
+                    CrashLogger.log("AudioManager", "Loudness of ${f.name}: ${meter.integrated()} LUFS over ${seconds}s in ${took}ms (complete=$complete)")
+                    if (!complete) return@withContext null
+                    val l = meter.integrated()?.let { Loudness(it, meter.peakDb(), seconds, wholeTrack = true) } ?: return@withContext null
+                    rememberLoudness(loudnessKey(f), l)
+                    l
+                } catch (e: Exception) {
+                    CrashLogger.log("AudioManager", "Loudness measurement failed for ${f.name}", e); null
+                } finally {
+                    runCatching { android.os.Process.setThreadPriority(prio) }
+                }
+            }
+        }
+    }
 
     private fun spectrogramCacheKey(musicFile: MusicFile) = "${musicFile.uri}_${musicFile.size}_q5"
 
@@ -1183,11 +1260,14 @@ class AudioManager(private val context: Context) {
                 override fun accept(block: ShortArray, count: Int) { builder?.accept(block, count) }
             }
             _spectrogramProgress.value = 0.02f
+            val meter = LoudnessMeter()
+            val deadline = android.os.SystemClock.elapsedRealtime() + SPECTROGRAM_DECODE_DEADLINE_MS + seconds * 250L
             val decoded = spectrogramDecoder.decode(
                 musicFile.uri,
-                deadlineMs = android.os.SystemClock.elapsedRealtime() + SPECTROGRAM_DECODE_DEADLINE_MS + seconds * 250L,
+                deadlineMs = deadline,
                 seconds = seconds,
-                sink = sink
+                sink = sink,
+                meter = meter
             ) { p -> _spectrogramProgress.value = 0.02f + 0.9f * p }
             val b = builder
             if (decoded == null || b == null) {
@@ -1219,7 +1299,13 @@ class AudioManager(private val context: Context) {
                 maxFreqHz = b.maxFreq,
                 cutoffHz = cut.cutoffHz,
                 bandwidthHz = cut.bandwidthHz,
-                requestedSeconds = seconds
+                requestedSeconds = seconds,
+                loudness = meter.integrated()?.let { lufs ->
+                    val secs = meter.frames / decoded.sampleRate.toFloat()
+                    // Stopped before the cap and not by the deadline: it reached the end of the track.
+                    val whole = secs < seconds - 1 && android.os.SystemClock.elapsedRealtime() < deadline
+                    Loudness(lufs, meter.peakDb(), secs, whole).also { if (whole) rememberLoudness(loudnessKey(musicFile), it) }
+                }
             )
             CrashLogger.log("AudioManager", "Spectrogram done: ${b.columnCount} columns → ${outWidth}px, " +
                 "${"%.1f".format(analyzedSamples / decoded.sampleRate.toFloat())}s analysed in ${System.currentTimeMillis() - t0}ms")

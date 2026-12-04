@@ -145,6 +145,43 @@ private fun formatFileSize(sizeBytes: Long): String {
  */
 data class FolderLocation(val place: String, val kind: String, val parts: List<String>)
 
+/** Loudness above a row's Reject button: "-9.8" in its quality colour; "…" until measured. */
+@Composable
+fun LufsBadge(l: com.example.mobiledigger.audio.Loudness?) {
+    Text(
+        l?.let { String.format(java.util.Locale.US, "%.1f", it.lufs) } ?: "…",
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 10.sp),
+        fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false,
+        color = l?.let { qualityColor(lufsScore(it.lufs)) } ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+    )
+}
+
+/**
+ * 0 = bad (red) … 1 = good (green). Strict: only lossless (≈700 kbps and up) is fully green;
+ * 320 kbps MP3 is yellow-green, 256 amber, 192 and below red.
+ */
+fun bitrateScore(kbps: Int): Float = when {
+    kbps >= 700 -> 1f
+    kbps >= 320 -> 0.65f + 0.35f * ((kbps - 320) / 380f)
+    else -> ((kbps - 192) / 128f * 0.65f).coerceIn(0f, 0.65f)
+}
+
+/**
+ * Strict club loudness: -9…-6 LUFS is green. Quieter fades fast (-11 amber, -13 red); louder than
+ * -6 is crushed and fades towards amber/red by -3.
+ */
+fun lufsScore(lufs: Double): Float = when {
+    lufs > -6.0 -> (1f - ((lufs + 6.0) / 3.0).toFloat() * 0.8f).coerceIn(0.2f, 1f)
+    lufs >= -9.0 -> 1f
+    else -> (1f - ((-9.0 - lufs) / 4.0).toFloat()).coerceIn(0f, 1f)
+}
+
+/** Red → amber → green. */
+fun qualityColor(score: Float): Color {
+    val red = Color(0xFFEF4444); val amber = Color(0xFFF59E0B); val green = Color(0xFF22C55E)
+    return if (score < 0.5f) androidx.compose.ui.graphics.lerp(red, amber, score * 2) else androidx.compose.ui.graphics.lerp(amber, green, (score - 0.5f) * 2)
+}
+
 /** "3 on the phone, 12 on Diverse · ACER": where the rejected files are, for the delete dialogs. */
 fun rejectedWhere(files: List<com.example.mobiledigger.model.MusicFile>, drives: List<com.example.mobiledigger.file.drives.NetworkDrive>): String =
     files.groupingBy { com.example.mobiledigger.file.drives.DriveProxy.parse(it.uri)?.first }.eachCount()
@@ -176,7 +213,7 @@ fun folderLocation(
     return when (uri.scheme) {
         "http", "https" -> FolderLocation("Network · ${uri.host ?: "server"}", "network",
             (uri.pathSegments ?: emptyList()).dropLast(1))
-        "file" -> FolderLocation("Phone (app storage)", "phone",
+        "file" -> FolderLocation(if (uri.path?.startsWith("/storage/emulated/0/") == true) "Phone" else "Phone (app storage)", "phone",
             (uri.path ?: "").trim('/').split('/').dropLast(1).filter { it.isNotBlank() })
         "content" -> {
             val docId = runCatching { android.provider.DocumentsContract.getDocumentId(uri) }.getOrNull()
@@ -289,6 +326,24 @@ fun MusicPlayerScreen(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         uri?.let { viewModel.selectFolder(it) }
+    }
+    // Downloads can't be picked in the system folder picker (Android 11+), so it is read directly.
+    // That needs "All files access", granted once in Android's settings.
+    val downloadsUri = remember {
+        android.net.Uri.fromFile(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS))
+    }
+    val allFilesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (android.os.Environment.isExternalStorageManager()) viewModel.selectFolder(downloadsUri)
+        else android.widget.Toast.makeText(context, "Downloads needs \"All files access\" for MobileDigger", android.widget.Toast.LENGTH_LONG).show()
+    }
+    val openDownloads: () -> Unit = {
+        if (android.os.Environment.isExternalStorageManager()) viewModel.selectFolder(downloadsUri)
+        else {
+            android.widget.Toast.makeText(context, "Turn on \"Allow access to manage all files\" to load Downloads", android.widget.Toast.LENGTH_LONG).show()
+            val pkg = android.net.Uri.parse("package:" + context.packageName)
+            runCatching { allFilesLauncher.launch(android.content.Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, pkg)) }
+                .onFailure { allFilesLauncher.launch(android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+        }
     }
     
 
@@ -1006,6 +1061,10 @@ fun MusicPlayerScreen(
         var showDrivesDialog by remember { mutableStateOf(false) }
         val savedDrives by viewModel.drives.collectAsState()
         val alreadySorted by viewModel.alreadySorted.collectAsState()
+        val currentLoudness by viewModel.currentLoudness.collectAsState()
+        val loudnessVersion by viewModel.loudnessVersion.collectAsState()
+        val loudnessMeasuring by viewModel.loudnessMeasuring.collectAsState()
+        val loudnessFailed by viewModel.loudnessFailed.collectAsState()
         val activeDriveId by viewModel.activeDriveId.collectAsState()
         val activeDrive = savedDrives.firstOrNull { it.id == activeDriveId }
         LaunchedEffect(Unit) { viewModel.refreshDrives() }
@@ -1895,11 +1954,12 @@ fun MusicPlayerScreen(
                     recentSources = recentSources,
                     recentDestinations = recentDestinations,
                     onPickSource = { folderLauncher.launch(null) },
+                    onPickDownloads = openDownloads,
                     onPickDestination = { destLauncher.launch(null) },
                     onResume = { viewModel.resumeLastSources() },
                     onOpenDrives = { showDrivesDialog = true },
                     onOpenIpod = { com.example.mobiledigger.ipod.IpodManager.openPage() },
-                    onLoadRecent = { viewModel.setSourceFolderPreference(android.net.Uri.parse(it)) },
+                    onLoadRecent = { viewModel.selectFolder(android.net.Uri.parse(it)) },
                     onRemoveRecent = { viewModel.removeRecentSource(it) },
                     onSetDestination = { viewModel.selectDestinationFolder(android.net.Uri.parse(it)) },
                     onRemoveDestination = { viewModel.removeRecentDestination(it) },
@@ -2079,7 +2139,10 @@ fun MusicPlayerScreen(
                         translationY = if (boxH > 0f) shift.coerceAtLeast(-(boxH / 2f - size.height / 2f)) else 0f
                     }) { LoadingCard() }
                 }
-            } else {
+            } else if (hasSourceFolder) {
+                // The player, tabs and list exist only once something is loaded. Before, they were
+                // composed under the home page too (an empty list said "Nothing left to sort" there,
+                // and the message banners showed twice).
                 val listState = rememberLazyListState()
                 LaunchedEffect(listState) { viewModel.scrollToTop.collect { runCatching { listState.animateScrollToItem(0) } } }
                 // Optimized scroll detection - minimize recomposition frequency
@@ -4821,8 +4884,10 @@ fun MusicPlayerScreen(
                                                 verticalArrangement = Arrangement.spacedBy(3.dp),
                                                 horizontalAlignment = Alignment.CenterHorizontally
                                             ) {
-                                                // Dislike button
+                                                // Dislike button (Liked: loudness on top, button a bit smaller so the row keeps its height)
                                                 if (!isMultiSelectionMode && (currentPlaylistTab == PlaylistTab.TODO || currentPlaylistTab == PlaylistTab.LIKED)) {
+                                                    val rowLufs = if (currentPlaylistTab == PlaylistTab.LIKED) remember(item.uri, loudnessVersion) { viewModel.loudnessOf(item) } else null
+                                                    if (currentPlaylistTab == PlaylistTab.LIKED) LufsBadge(rowLufs)
                                                     IconButton(
                                                         onClick = {
                                                             try {
@@ -4847,13 +4912,13 @@ fun MusicPlayerScreen(
                                                                 CrashLogger.log("Debug", "Error in dislike button: ${e.message}")
                                                             }
                                                         },
-                                                        modifier = Modifier.size(32.dp)
+                                                        modifier = Modifier.size(if (currentPlaylistTab == PlaylistTab.LIKED) 22.dp else 32.dp)
                                                     ) {
                                                         Icon(
                                                             Icons.Default.ThumbDown, 
                                                             contentDescription = "Dislike", 
                                                             tint = NoButton,
-                                                            modifier = Modifier.size(18.dp)
+                                                            modifier = Modifier.size(if (currentPlaylistTab == PlaylistTab.LIKED) 14.dp else 18.dp)
                                                         )
                                                     }
                                                 }
@@ -4876,6 +4941,10 @@ fun MusicPlayerScreen(
                                         } else {
                                             // Dislike button for inactive rows (original behavior)
                                             if ((currentPlaylistTab == PlaylistTab.TODO || currentPlaylistTab == PlaylistTab.LIKED) && !isMultiSelectionMode) {
+                                                val liked = currentPlaylistTab == PlaylistTab.LIKED
+                                                val rowLufs = if (liked) remember(item.uri, loudnessVersion) { viewModel.loudnessOf(item) } else null
+                                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                if (liked) LufsBadge(rowLufs)
                                                 IconButton(
                                                     onClick = { 
                                                         try {
@@ -4887,14 +4956,16 @@ fun MusicPlayerScreen(
                                                             CrashLogger.log("Debug", "Error in dislike button: ${e.message}")
                                                         }
                                                     },
-                                                    modifier = Modifier.size(adaptiveButtonSize) // Adaptive button size
+                                                    // Liked: smaller, to make room for the loudness above it
+                                                    modifier = Modifier.size(if (liked) (adaptiveButtonSize - 12.dp).coerceAtLeast(18.dp) else adaptiveButtonSize)
                                                 ) {
                                                     Icon(
                                                         Icons.Default.ThumbDown, 
                                                         contentDescription = "Dislike", 
                                                         tint = NoButton,
-                                                        modifier = Modifier.size(adaptiveIconSize) // Adaptive icon size
+                                                        modifier = Modifier.size(if (liked) (adaptiveIconSize * 0.75f) else adaptiveIconSize)
                                                     )
+                                                }
                                                 }
                                                 Spacer(Modifier.width(10.dp))
                                             }
@@ -4957,14 +5028,16 @@ fun MusicPlayerScreen(
                                                 val progressPercent = if (duration > 0) currentPosition.toFloat() / duration else 0f
                                                 val trackDurationText = if (duration > 0) { val m = duration / 60000; val s = (duration % 60000) / 1000; "${m}:${"%02d".format(s)}" } else ""
                                                 val trackSizeText = if (item.size > 0) { "%.1f MB".format(item.size / (1024.0 * 1024.0)) } else ""
-                                                val trackBitrateText = if (item.bitrate > 0) "${item.bitrate}kbps" else ""
+                                                val kbps = if (item.bitrate > 0) item.bitrate else if (item.size > 0 && duration > 0) calculateBitrate(item.size, duration) else 0
+                                                val trackBitrateText = ""
                                                 val wasSorted = if (currentPlaylistTab == PlaylistTab.TODO) alreadySorted[item.uri] else null
-                                                val trackInfoParts = listOfNotNull(trackDurationText.ifEmpty { null }, trackBitrateText.ifEmpty { null }, trackSizeText.ifEmpty { null })
+                                                val trackLufs = currentLoudness?.takeIf { it.first == item.uri }?.second
+                                                val trackInfoParts = listOfNotNull(trackDurationText.ifEmpty { null }, trackSizeText.ifEmpty { null })
                                                 Column(
                                                     modifier = Modifier.weight(1f)
                                                 ) {
                                                     // Track info above waveform
-                                                    if (trackInfoParts.isNotEmpty() || wasSorted != null) {
+                                                    if (trackInfoParts.isNotEmpty() || wasSorted != null || kbps > 0) {
                                                         Text(
                                                             text = androidx.compose.ui.text.buildAnnotatedString {
                                                                 if (wasSorted != null) {
@@ -4976,9 +5049,22 @@ fun MusicPlayerScreen(
                                                                     if (trackInfoParts.isNotEmpty()) append(" | ")
                                                                 }
                                                                 append(trackInfoParts.joinToString(" | "))
+                                                                // Quality at a glance: green = fine for a club, red = not, in between = so-so
+                                                                fun graded(text: String, score: Float) {
+                                                                    append(" | ")
+                                                                    pushStyle(androidx.compose.ui.text.SpanStyle(color = qualityColor(score), fontWeight = FontWeight.Bold))
+                                                                    append(text); pop()
+                                                                }
+                                                                if (kbps > 0) graded("$kbps kbps", bitrateScore(kbps))
+                                                                if (trackLufs != null) graded(trackLufs.label, lufsScore(trackLufs.lufs))
+                                                                else append(" | " + when (item.uri) {
+                                                                    loudnessMeasuring -> "LUFS …"
+                                                                    loudnessFailed -> "LUFS n/a"
+                                                                    else -> "LUFS …"
+                                                                })
                                                             },
-                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 6.sp, lineHeight = 7.sp),
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, lineHeight = 13.sp),
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.9f),
                                                             textAlign = TextAlign.Center,
                                                             maxLines = 1,
                                                             modifier = Modifier.fillMaxWidth()

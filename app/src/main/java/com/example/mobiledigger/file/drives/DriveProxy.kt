@@ -67,6 +67,31 @@ object DriveProxy {
         return segs[1] to segs.drop(2).joinToString("/")
     }
 
+    private class OpenRead(val key: String, val socket: Socket, val stream: RemoteStream)
+    private val openReads: MutableSet<OpenRead> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Closes every stream still open on this file. Needed before deleting it: a reader that was
+     * abandoned half way keeps the file open on the server, and the delete only happens once the
+     * last handle is closed.
+     */
+    fun release(driveId: String, path: String) {
+        val key = "$driveId/${path.trim('/')}"
+        openReads.filter { it.key == key }.forEach { r ->
+            openReads.remove(r)
+            runCatching { r.socket.close() } // unblocks a write nobody is reading
+            runCatching { r.stream.close() }
+        }
+    }
+
+    /** Renamed files: old "drive/path" → new path, so a player still holding the old address keeps working. */
+    private val aliases = ConcurrentHashMap<String, String>()
+    fun alias(driveId: String, oldPath: String, newPath: String) { aliases["$driveId/${oldPath.trim('/')}"] = newPath.trim('/') }
+
+    /** True for AIFF served by this proxy: Android's media readers can't parse it and leave the stream open. */
+    fun isDriveAiff(uri: Uri?): Boolean = isDriveUri(uri) &&
+        (uri?.lastPathSegment ?: "").lowercase().let { it.endsWith(".aif") || it.endsWith(".aiff") }
+
     /** Drop cached connections (after a drive is edited or deleted). */
     fun invalidate(driveId: String? = null) {
         val keys = if (driveId == null) clients.keys.toList() else listOf(driveId)
@@ -105,9 +130,10 @@ object DriveProxy {
                 if (!rawPath.startsWith("/d/")) return status(out, 404, "Not Found")
                 val rest = rawPath.removePrefix("/d/")
                 val id = rest.substringBefore('/')
-                val filePath = rest.substringAfter('/', "").split('/')
+                var filePath = rest.substringAfter('/', "").split('/')
                     .joinToString("/") { URLDecoder.decode(it.replace("+", "%2B"), "UTF-8") }
                 val client = clientFor(id) ?: return status(out, 404, "Unknown drive")
+                aliases["$id/${filePath.trim('/')}"]?.let { filePath = it }
 
                 val start = range?.removePrefix("bytes=")?.substringBefore('-')?.toLongOrNull() ?: 0L
                 val requestedEnd = range?.removePrefix("bytes=")?.substringAfter('-', "")?.toLongOrNull()
@@ -117,7 +143,8 @@ object DriveProxy {
                     clients.remove(id)
                     return status(out, 502, "Bad Gateway")
                 }
-                stream.use { rs ->
+                val opened = OpenRead("$id/${filePath.trim('/')}", s, stream).also { openReads.add(it) }
+                try { stream.use { rs ->
                     val total = rs.totalSize
                     val end = when {
                         total <= 0 -> -1L
@@ -144,7 +171,7 @@ object DriveProxy {
                         left -= n
                     }
                     out.flush()
-                }
+                } } finally { openReads.remove(opened) }
             } catch (_: java.net.SocketException) {
                 // Player closed the connection (seek / skip) — normal.
             } catch (e: Exception) {

@@ -91,7 +91,7 @@ object RejectDeleter {
         val failed = mutableListOf<Pair<PendingReject, String>>()
     }
 
-    fun run(client: DriveClient, items: List<PendingReject>, onEach: () -> Unit = {}): Result {
+    fun run(client: DriveClient, items: List<PendingReject>, release: (PendingReject) -> Unit = {}, recheckMs: Long = 700, onEach: () -> Unit = {}): Result {
         val out = Result()
         var offline: String? = null
         for ((folder, group) in items.groupBy { it.path.trim('/').substringBeforeLast('/', "") }) {
@@ -110,14 +110,21 @@ object RejectDeleter {
                     there == null -> { out.alreadyGone += p; onEach() }
                     // Same name, different file (e.g. replaced since): not the one that was rejected.
                     p.size > 0 && there.size > 0 && p.size != there.size -> fail(listOf(p), "The file changed since you rejected it")
-                    else -> try { client.delete(there.path); tried += p } catch (e: Exception) { fail(listOf(p), e.message ?: "The drive refused") }
+                    else -> try { release(p); client.delete(there.path); tried += p } catch (e: Exception) { fail(listOf(p), e.message ?: "The drive refused") }
                 }
             }
             if (tried.isEmpty()) continue
-            // Trust the drive, not the call: look again.
-            val after = try { client.list(folder).mapTo(HashSet()) { it.path.trim('/') } } catch (_: Exception) { null }
+            // Trust the drive, not the call: look again. A server finishes a delete only when nobody
+            // has the file open any more, so give it a few seconds.
+            fun left() = try { client.list(folder).mapTo(HashSet()) { it.path.trim('/') } } catch (_: Exception) { null }
+            var after = left()
+            var checks = 0
+            while (after != null && tried.any { it.path.trim('/') in after!! } && checks++ < 6) {
+                Thread.sleep(recheckMs)
+                after = left()
+            }
             tried.forEach {
-                if (after != null && it.path.trim('/') in after) out.failed += it to "The drive still has it" else out.deleted += it
+                if (after != null && it.path.trim('/') in after!!) out.failed += it to "Something still has it open. Try again in a minute" else out.deleted += it
                 onEach()
             }
         }

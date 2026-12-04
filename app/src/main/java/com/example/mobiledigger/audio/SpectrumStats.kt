@@ -20,7 +20,9 @@ data class SpectrogramInfo(
     /** Highest frequency that still has meaningful energy (≈ "bandwidth"). */
     val bandwidthHz: Int,
     /** How many seconds were asked for (the track may be shorter). */
-    val requestedSeconds: Int = 180
+    val requestedSeconds: Int = 180,
+    /** Loudness of the analysed span (whole track when [Loudness.wholeTrack]). */
+    val loudness: Loudness? = null
 )
 
 object SpectrumStats {

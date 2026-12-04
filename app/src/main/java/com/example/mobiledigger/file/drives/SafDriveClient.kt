@@ -105,4 +105,13 @@ class SafDriveClient(context: Context, private val tree: Uri) : DriveClient {
             ?: throw DriveException("Can't create ${p.substringAfterLast('/')}")
         (cr.openOutputStream(target, "wt") ?: throw DriveException("Can't write ${p.substringAfterLast('/')}")).use { input.copyTo(it, 256 * 1024) }
     }
+
+    override fun rename(path: String, newName: String): String {
+        val p = path.trim('/')
+        val uri = DocumentsContract.renameDocument(cr, docUri(idOf(p)), newName)
+            ?: throw DriveException("The drive refused to rename it")
+        val target = joinPath(p.substringBeforeLast('/', ""), DocumentsContract.getDocumentId(uri).substringAfterLast('/'))
+        ids.remove(p); ids[target] = DocumentsContract.getDocumentId(uri)
+        return target
+    }
 }

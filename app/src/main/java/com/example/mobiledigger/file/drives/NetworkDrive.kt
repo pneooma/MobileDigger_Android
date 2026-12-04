@@ -80,6 +80,38 @@ data class NetworkDrive(
     }
 }
 
+/** Logins already saved for a computer, so connecting to another of its services doesn't ask again. */
+object DriveLogins {
+    fun hostOf(address: String) = address.trim().substringAfter("://").substringBefore('/').substringBefore(':').lowercase()
+
+    /** (username, password) for shared folders on any of [hosts]. */
+    fun smb(drives: List<NetworkDrive>, hosts: Collection<String>): Pair<String, String>? {
+        val h = hosts.map { it.lowercase() }.toSet()
+        return drives.firstOrNull { it.type == DriveType.SMB && hostOf(it.address) in h && it.username.isNotBlank() }?.let { it.username to it.password }
+            ?: drives.firstOrNull { it.type == DriveType.MOBILEDIGGER && hostOf(it.address) in h && it.writeUser.isNotBlank() }?.let { it.writeUser to it.writePassword }
+    }
+
+    /** The library server password saved for any of [hosts]. */
+    fun server(drives: List<NetworkDrive>, hosts: Collection<String>): String? {
+        val h = hosts.map { it.lowercase() }.toSet()
+        return drives.firstOrNull { it.type == DriveType.MOBILEDIGGER && hostOf(it.address) in h && it.password.isNotBlank() }?.password
+    }
+
+    /** Can something be reached at the drive's address right now? (Quick knock, no login.) */
+    fun reachable(d: NetworkDrive, timeoutMs: Int = 1500): Boolean = runCatching {
+        val a = d.address.trim()
+        val url = if ("://" in a) java.net.URI(a) else null
+        val host = url?.host ?: hostOf(a)
+        val port = when (d.type) {
+            DriveType.SMB -> a.removePrefix("smb://").substringBefore('/').substringAfter(':', "").toIntOrNull() ?: 445
+            DriveType.WEBDAV -> url?.port?.takeIf { it > 0 } ?: if (url?.scheme == "https") 443 else 80
+            else -> (url?.port?.takeIf { it > 0 }) ?: a.substringAfter(':', "").substringBefore('/').toIntOrNull() ?: 8080
+        }
+        java.net.Socket().use { it.connect(java.net.InetSocketAddress(host, port), timeoutMs) }
+        true
+    }.getOrDefault(false)
+}
+
 /** Saved drives + which one is the active music source. Stored in the app's private prefs. */
 class DriveStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("mobiledigger_prefs", Context.MODE_PRIVATE)

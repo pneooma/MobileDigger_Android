@@ -124,50 +124,103 @@ object SendLiked {
                 parents.forEach { runCatching { c0.mkdirs(it) } }
                 val listings: Map<String, List<RemoteEntry>> = parents.associateWith { p -> runCatching { c0.list(p) }.getOrDefault(emptyList()) }
                 val queue = ConcurrentLinkedQueue(files)
+                val retryLater = ConcurrentLinkedQueue<Triple<String, DocumentFile, Long>>()
+
+                /** Sends one file; throws on any problem (the caller decides whether to retry). */
+                suspend fun sendOne(b: com.example.mobiledigger.file.drives.DriveClient, rel: String, f: DocumentFile, size: Long, counted: AtomicLong) {
+                    val target = "Liked/$rel"
+                    val parent = target.substringBeforeLast('/')
+                    val name = target.substringAfterLast('/')
+                    val raw = app.contentResolver.openInputStream(f.uri) ?: throw java.io.IOException("Can't read $rel")
+                    val active = kotlin.coroutines.coroutineContext
+                    val counting = object : java.io.FilterInputStream(raw) {
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (!active.isActive) throw java.io.InterruptedIOException("Stopped")
+                            val n = super.read(b, off, len)
+                            if (n > 0) { counted.addAndGet(n.toLong()); bytesSent.addAndGet(n.toLong()); bytesDone.addAndGet(n.toLong()) }
+                            return n
+                        }
+                    }
+                    counting.use { b.write(target, it, size) }
+                    val there = b.list(parent).firstOrNull { same(it.name, name) }
+                    if (there?.size != size) {
+                        runCatching { b.delete(target) }
+                        throw java.io.IOException("arrived as ${there?.size ?: "missing"} bytes, expected $size")
+                    }
+                }
+
+                /**
+                 * One file with patience: Wi-Fi dropouts of a few seconds (weak signal, the computer's
+                 * Wi-Fi napping) are waited out — up to 5 tries over about 75 s — instead of failing
+                 * every file that happens to be queued during the gap.
+                 */
+                suspend fun sendPatiently(b: com.example.mobiledigger.file.drives.DriveClient, rel: String, f: DocumentFile, size: Long, finalPass: Boolean): Boolean {
+                    val name = rel.substringAfterLast('/')
+                    var attempt = 0
+                    while (true) {
+                        val counted = AtomicLong()
+                        current += name
+                        try {
+                            sendOne(b, rel, f, size, counted)
+                            return true
+                        } catch (ex: CancellationException) {
+                            throw ex
+                        } catch (ex: Exception) {
+                            // Undo this try's progress; it starts over
+                            bytesDone.addAndGet(-counted.get())
+                            attempt++
+                            if (attempt >= 5) {
+                                if (finalPass) CrashLogger.log("SendLiked", "Failed: $rel", ex)
+                                return false
+                            }
+                            CrashLogger.log("SendLiked", "Retrying $rel (try ${attempt + 1}): ${ex.message}")
+                            current -= name
+                            val waiting = "$name · waiting for ${dst.name}, retrying"
+                            current += waiting
+                            try {
+                                delay(5_000L * attempt)    // 5, 10, 15, 20 s
+                                runCatching { b.close() }  // next call reconnects
+                            } finally { current -= waiting }
+                        } finally {
+                            current -= name
+                        }
+                    }
+                }
+
                 coroutineScope {
                     clients.forEach { b ->
                         launch {
                             while (isActive) {
-                                val (rel, f, size) = queue.poll() ?: break
+                                val item = queue.poll() ?: break
+                                val (rel, f, size) = item
                                 val target = "Liked/$rel"
                                 val parent = target.substringBeforeLast('/')
                                 val name = target.substringAfterLast('/')
-                                var sentThis = 0L
-                                try {
-                                    if (listings[parent].orEmpty().any { same(it.name, name) && it.size == size }) skipped.incrementAndGet()
-                                    else {
-                                        current += name
-                                        val raw = app.contentResolver.openInputStream(f.uri) ?: throw java.io.IOException("Can't read $rel")
-                                        val counting = object : java.io.FilterInputStream(raw) {
-                                            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                                                if (!isActive) throw java.io.InterruptedIOException("Stopped")
-                                                val n = super.read(b, off, len)
-                                                if (n > 0) { sentThis += n; bytesSent.addAndGet(n.toLong()); bytesDone.addAndGet(n.toLong()) }
-                                                return n
-                                            }
-                                        }
-                                        counting.use { b.write(target, it, size) }
-                                        val there = runCatching { b.list(parent) }.getOrDefault(emptyList()).firstOrNull { same(it.name, name) }
-                                        if (there?.size != size) {
-                                            failed.incrementAndGet()
-                                            CrashLogger.log("SendLiked", "$rel arrived as ${there?.size ?: "missing"} bytes, expected $size")
-                                            runCatching { b.delete(target) }
-                                            continue
-                                        }
-                                    }
-                                    if (move && f.delete()) moved += f.uri
-                                } catch (ex: Exception) {
-                                    if (isActive) {
-                                        failed.incrementAndGet()
-                                        CrashLogger.log("SendLiked", "Failed: $rel", ex)
-                                    }
-                                } finally {
-                                    current -= name
-                                    bytesDone.addAndGet(size - sentThis)
-                                    done.incrementAndGet()
+                                if (listings[parent].orEmpty().any { same(it.name, name) && it.size == size }) {
+                                    skipped.incrementAndGet(); bytesDone.addAndGet(size); done.incrementAndGet()
+                                    continue
                                 }
+                                if (sendPatiently(b, rel, f, size, finalPass = false)) {
+                                    if (move && f.delete()) moved += f.uri
+                                    done.incrementAndGet()
+                                } else retryLater += item   // one more go at the end
                             }
                         }
+                    }
+                }
+                // Last pass for what didn't make it (one connection, after a pause)
+                if (retryLater.isNotEmpty()) {
+                    delay(10_000)
+                    val b = clients[0]
+                    runCatching { b.close() }
+                    for ((rel, f, size) in retryLater) {
+                        if (sendPatiently(b, rel, f, size, finalPass = true)) {
+                            if (move && f.delete()) moved += f.uri
+                        } else {
+                            failed.incrementAndGet()
+                            bytesDone.addAndGet(size)   // counted as handled
+                        }
+                        done.incrementAndGet()
                     }
                 }
                 ticker.cancel()

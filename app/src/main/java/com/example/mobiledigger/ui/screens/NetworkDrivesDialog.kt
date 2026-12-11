@@ -245,6 +245,7 @@ private fun DriveListPage(
         ) {
             item { SectionLabel("This phone") }
             item { PhoneStorageCard() }
+            item { SendLikedButton(viewModel, drives) }
             item { SectionLabel("Plugged into the phone") }
             if (attached.isEmpty()) item {
                 HintCard(
@@ -307,6 +308,57 @@ private fun DriveListPage(
             },
             confirmButton = { TextButton(onClick = { onDelete(d); confirmDelete = null }) { Text(if (usb) "Forget" else "Remove") } },
             dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } }
+        )
+    }
+}
+
+/** "Send Liked to a drive…": the phone's Liked folder to a computer on the Wi-Fi or a USB drive. */
+@Composable
+private fun SendLikedButton(viewModel: MusicViewModel, drives: List<NetworkDrive>) {
+    var open by remember { mutableStateOf(false) }
+    val driveMove by viewModel.driveMove.collectAsState()
+    val busy = driveMove?.finished == false
+    OutlinedButton(
+        onClick = { open = true }, enabled = !busy,
+        modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(16.dp)
+    ) {
+        Icon(Icons.Default.DriveFileMove, null); Spacer(Modifier.width(8.dp))
+        Text("Send Liked to a computer or drive…", maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    driveMove?.takeIf { it.label.contains(" Liked to ") }?.let { m ->
+        Text(if (m.finished) "${m.label}: done" else if (m.total == 0) "${m.label}: listing files…" else "${m.label}: ${m.done}/${m.total}",
+            style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp))
+        if (!m.finished) LinearProgressIndicator(
+            progress = { if (m.total == 0) 0f else m.done.toFloat() / m.total },
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+        )
+    }
+    if (open) {
+        val targets = drives.filter { it.type != DriveType.MOBILEDIGGER || it.writeShare.isNotBlank() }
+        var move by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { open = false },
+            title = { Text("Send Liked to…") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(checked = move, onCheckedChange = { move = it }); Spacer(Modifier.width(10.dp))
+                        Text(if (move) "Move: each track is removed from the phone once it's safely there" else "Copy: the tracks stay on the phone too",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (targets.isEmpty()) Text("No drive yet. To send to a Mac: turn on File Sharing on the Mac, then “Add a network drive” here.")
+                    targets.forEach { t ->
+                        ListItem(
+                            headlineContent = { Text(t.name) },
+                            supportingContent = { Text("into a folder “Liked” at its top; tracks already there are skipped") },
+                            leadingContent = { Icon(driveIcon(t.type), null) },
+                            modifier = Modifier.clickable { open = false; viewModel.sendLikedToDrive(t, move) }
+                        )
+                    }
+                }
+            },
+            confirmButton = {}, dismissButton = { TextButton(onClick = { open = false }) { Text("Cancel") } }
         )
     }
 }

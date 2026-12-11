@@ -2330,6 +2330,72 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
         }
     }
 
+    /**
+     * Copies (or moves) the phone's Liked folder, subfolders included, into a folder "Liked" at the
+     * top of [dst] — e.g. a Mac's shared folder over Wi-Fi. Files already there with the same size
+     * are skipped, so it can be run again to send only what's new. On a move each phone file is
+     * deleted only after the copy on the drive has the right size.
+     */
+    fun sendLikedToDrive(dst: com.example.mobiledigger.file.drives.NetworkDrive, move: Boolean) {
+        if (_driveMove.value?.finished == false) { _errorMessage.value = "Another copy to a drive is still running"; return }
+        val label = "${if (move) "Moving" else "Copying"} Liked to ${dst.name}"
+        viewModelScope.launch(Dispatchers.IO) {
+            val liked = fileManager.likedFolderOrNull()
+            if (liked == null || !liked.isDirectory) { _errorMessage.value = "There is no Liked folder on the phone yet"; return@launch }
+            val b = com.example.mobiledigger.file.drives.DriveClients.create(dst)
+            var failed = 0; var skipped = 0
+            val movedUris = mutableSetOf<android.net.Uri>()
+            try {
+                _driveMove.value = DriveMove(label, 0, 0)
+                val files = mutableListOf<Pair<String, androidx.documentfile.provider.DocumentFile>>()
+                fun walk(d: androidx.documentfile.provider.DocumentFile, rel: String, depth: Int) {
+                    if (depth > 20) return
+                    d.listFiles().forEach { f ->
+                        val n = f.name ?: return@forEach
+                        if (n.startsWith(".")) return@forEach
+                        if (f.isDirectory) walk(f, if (rel.isEmpty()) n else "$rel/$n", depth + 1) else files += (if (rel.isEmpty()) n else "$rel/$n") to f
+                    }
+                }
+                walk(liked, "", 0)
+                val listings = mutableMapOf<String, List<com.example.mobiledigger.file.drives.RemoteEntry>>()
+                fun there(parent: String) = listings.getOrPut(parent) { runCatching { b.list(parent) }.getOrDefault(emptyList()) }
+                files.forEachIndexed { i, (rel, f) ->
+                    _driveMove.value = DriveMove(label, i, files.size)
+                    val target = "Liked/$rel"
+                    val parent = target.substringBeforeLast('/')
+                    val name = target.substringAfterLast('/')
+                    val size = f.length()
+                    try {
+                        b.mkdirs(parent)
+                        if (there(parent).any { it.name == name && it.size == size }) skipped++
+                        else {
+                            getApplication<Application>().contentResolver.openInputStream(f.uri)!!.use { b.write(target, it, size) }
+                            listings.remove(parent)
+                            if (there(parent).none { it.name == name && it.size == size }) {
+                                failed++; runCatching { b.delete(target) }; listings.remove(parent); return@forEachIndexed
+                            }
+                        }
+                        if (move && f.delete()) movedUris += f.uri
+                    } catch (ex: Exception) {
+                        failed++
+                        CrashLogger.log("MusicViewModel", "Send Liked to drive failed: $rel", ex)
+                    }
+                }
+                if (movedUris.isNotEmpty()) _likedFiles.value = _likedFiles.value.filterNot { it.uri in movedUris }
+                _driveMove.value = DriveMove(label, files.size, files.size, finished = true)
+                _errorMessage.value = "${if (move) "Moved" else "Copied"} ${files.size - failed - skipped} Liked files to ${dst.name}" +
+                    (if (skipped > 0) ", $skipped were already there" else "") +
+                    (if (failed > 0) ". $failed failed and stayed on the phone." else ".")
+            } catch (ex: Exception) {
+                _driveMove.value = DriveMove(label, 0, 0, finished = true)
+                _errorMessage.value = "Couldn't send Liked to ${dst.name}: ${ex.message}"
+            } finally {
+                runCatching { b.close() }
+                delay(4000); if (_driveMove.value?.finished == true) _driveMove.value = null
+            }
+        }
+    }
+
     fun refreshDrives() {
         // A music server with write access but no login for it: reuse the shared-folder login of the same computer
         driveStore.all().filter { it.type == com.example.mobiledigger.file.drives.DriveType.MOBILEDIGGER && it.writeShare.isNotBlank() && it.writeUser.isBlank() }

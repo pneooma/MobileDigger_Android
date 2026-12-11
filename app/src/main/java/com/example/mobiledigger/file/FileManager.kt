@@ -775,6 +775,9 @@ class FileManager(private val context: Context) {
         (uri.scheme == "content" || uri.scheme == "file") &&
             !com.example.mobiledigger.file.drives.DriveProxy.isDriveUri(uri)
 
+    /** The Liked folder of the destination, if there is one (for sending it to a drive). */
+    fun likedFolderOrNull(): DocumentFile? = likedFolder(create = false)
+
     /** The Liked folder in the destination ("I DIG" on older setups), created if missing. */
     private fun likedFolder(create: Boolean): DocumentFile? {
         val dest = destinationFolder ?: return null

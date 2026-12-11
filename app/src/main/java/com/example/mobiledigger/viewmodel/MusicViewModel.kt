@@ -1732,10 +1732,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
             checkMemoryPressureAndCleanup()
             
             // Additional memory check specifically for waveform and file operations
-            val runtime = Runtime.getRuntime()
-            val availableMemoryMB = (runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()) / (1024 * 1024)
+            val availableMemoryMB = com.example.mobiledigger.util.Heap.availableMb()
             CrashLogger.log("MusicViewModel", "📁 LOAD_CURRENT_FILE() - available memory: ${availableMemoryMB}MB")
-            if (availableMemoryMB < 50) {
+            if (availableMemoryMB < 12) {
                 CrashLogger.log("MusicViewModel", "📁 LOAD_CURRENT_FILE() - critical low memory ($availableMemoryMB MB) - stopping file processing")
                 return
             }

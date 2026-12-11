@@ -290,10 +290,10 @@ class FileManager(private val context: Context) {
         val musicFiles = mutableListOf<MusicFile>()
         Log.d("FileManager", "Starting scanForMusicFiles with extensions: $musicExtensions")
         
-        // Memory safety: Check available memory before scanning
-        val runtime = Runtime.getRuntime()
-        val availableMemoryMB = (runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()) / (1024 * 1024)
-        if (availableMemoryMB < 50) {
+        // Memory safety: only give up when the heap is really full (after a GC). Skipping silently
+        // used to show "Nothing left to sort" while e.g. Send Liked had buffers in flight.
+        val availableMemoryMB = com.example.mobiledigger.util.Heap.availableMb()
+        if (availableMemoryMB < 12) {
             CrashLogger.log("FileManager", "Low memory detected ($availableMemoryMB MB), skipping file scan")
             return emptyList()
         }

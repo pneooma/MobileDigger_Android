@@ -33,6 +33,8 @@ class SmbDriveClient(private val drive: NetworkDrive, private val root: String =
 
     private var client: SMBClient? = null
     private var connection: Connection? = null
+    /** Upload buffers, reused across writes (one client = one write at a time). */
+    private val ring = arrayOfNulls<ByteArray>(WRITE_WINDOW)
     private var session: Session? = null
     private var share: DiskShare? = null
 
@@ -160,12 +162,16 @@ class SmbDriveClient(private val drive: NetworkDrive, private val root: String =
                 if (wrote != n.toLong()) throw java.io.IOException("Short write: $wrote of $n bytes")
             }
             var offset = 0L
+            var slot = 0
             while (true) {
-                val buf = ByteArray(chunk)
+                // Reuse a fixed ring of buffers: a slot is free again once its request (the oldest)
+                // has been answered, which awaitOldest() guarantees before we wrap around to it.
+                if (pending.size >= WRITE_WINDOW) awaitOldest()
+                val buf = ring.getOrNull(slot)?.takeIf { it.size == chunk } ?: ByteArray(chunk).also { if (slot < ring.size) ring[slot] = it }
+                slot = (slot + 1) % WRITE_WINDOW
                 var n = 0
                 while (n < chunk) { val r = input.read(buf, n, chunk - n); if (r < 0) break; n += r }
                 if (n == 0) break
-                if (pending.size >= WRITE_WINDOW) awaitOldest()
                 pending.addLast(file.writeAsync(buf, offset, 0, n) to n)
                 offset += n
                 if (n < chunk) break

@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.mobiledigger"
         minSdk = 31
         targetSdk = 36
-         versionCode = 13137
-         versionName = "13.137"
+         versionCode = 13138
+         versionName = "13.138"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

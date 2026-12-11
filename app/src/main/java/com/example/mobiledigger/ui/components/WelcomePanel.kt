@@ -67,7 +67,10 @@ fun WelcomePanel(
     sourceMode: String = "BOTH",
     onSourceMode: (String) -> Unit = {},
     /** Opens the results folder in the phone's file manager. */
-    onOpenSorted: (() -> Unit)? = null
+    onOpenSorted: (() -> Unit)? = null,
+    /** "Send Liked": the phone's Liked folder to a computer / drive over Wi-Fi. */
+    onSendLiked: (() -> Unit)? = null,
+    sendLikedBusy: Boolean = false
 ) {
     Column(
         Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 4.dp),
@@ -189,6 +192,26 @@ fun WelcomePanel(
                         modifier = Modifier.height(30.dp)
                     )
                 }
+            }
+        }
+
+        // Send Liked to a computer or drive (Wi-Fi / USB); progress shows in the banner on top
+        if (onSendLiked != null && destinationName != null) {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .clickable(enabled = !sendLikedBusy, onClick = onSendLiked).padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.DriveFileMove, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(10.dp))
+                Text("Send Liked", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (sendLikedBusy) "Sending… see progress above" else "To your computer or a drive, over Wi-Fi",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
+                )
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
 

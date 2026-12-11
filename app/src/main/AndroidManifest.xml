@@ -168,6 +168,11 @@
             android:name=".file.transfer.TransferService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- Keeps "Send Liked" (phone → computer / drive) going in the background -->
+        <service
+            android:name=".file.transfer.SendLikedService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- Keeps converting / sending to the iPod with the screen off or the app in the background -->
         <service
             android:name=".ipod.IpodService"

@@ -245,7 +245,6 @@ private fun DriveListPage(
         ) {
             item { SectionLabel("This phone") }
             item { PhoneStorageCard() }
-            item { SendLikedButton(viewModel, drives) }
             item { SectionLabel("Plugged into the phone") }
             if (attached.isEmpty()) item {
                 HintCard(
@@ -324,7 +323,7 @@ private fun etaText(secs: Long): String = when {
  */
 @Composable
 fun SendLikedProgress(viewModel: MusicViewModel, modifier: Modifier = Modifier) {
-    val m = viewModel.driveMove.collectAsState().value?.takeIf { it.label.contains(" Liked to ") } ?: return
+    val m = com.example.mobiledigger.file.transfer.SendLiked.state.collectAsState().value ?: return
     val fmt = TransferManager::fmt
     val accent = when {
         m.finished && (m.failed > 0 || m.stopped) -> MaterialTheme.colorScheme.tertiary
@@ -348,7 +347,7 @@ fun SendLikedProgress(viewModel: MusicViewModel, modifier: Modifier = Modifier) 
                 style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
             )
-            if (m.canStop && !m.finished) TextButton(onClick = { viewModel.stopSendLiked() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Stop") }
+            if (!m.finished) TextButton(onClick = { viewModel.stopSendLiked() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Stop") }
         }
         if (m.total == 0 && !m.finished) {
             Text("Listing tracks…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -393,49 +392,36 @@ fun SendLikedProgress(viewModel: MusicViewModel, modifier: Modifier = Modifier) 
     }
 }
 
-/** "Send Liked to a drive…": the phone's Liked folder to a computer on the Wi-Fi or a USB drive. */
+/** "Send Liked to…": pick a computer on the Wi-Fi or a drive, copy or move. Progress: [SendLikedProgress]. */
 @Composable
-private fun SendLikedButton(viewModel: MusicViewModel, drives: List<NetworkDrive>) {
-    var open by remember { mutableStateOf(false) }
-    val driveMove by viewModel.driveMove.collectAsState()
-    val busy = driveMove?.finished == false
-    OutlinedButton(
-        onClick = { open = true }, enabled = !busy,
-        modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(16.dp)
-    ) {
-        Icon(Icons.Default.DriveFileMove, null); Spacer(Modifier.width(8.dp))
-        Text("Send Liked to a computer or drive…", maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-    Spacer(Modifier.height(8.dp))
-    SendLikedProgress(viewModel)
-    if (open) {
-        val targets = drives.filter { it.type != DriveType.MOBILEDIGGER || it.writeShare.isNotBlank() }
-        var move by remember { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { open = false },
-            title = { Text("Send Liked to…") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Switch(checked = move, onCheckedChange = { move = it }); Spacer(Modifier.width(10.dp))
-                        Text(if (move) "Move: each track is removed from the phone once it's safely there" else "Copy: the tracks stay on the phone too",
-                            style = MaterialTheme.typography.bodySmall)
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    if (targets.isEmpty()) Text("No drive yet. To send to a Mac: turn on File Sharing on the Mac, then “Add a network drive” here.")
-                    targets.forEach { t ->
-                        ListItem(
-                            headlineContent = { Text(t.name) },
-                            supportingContent = { Text("into a folder “Liked” at its top; tracks already there are skipped") },
-                            leadingContent = { Icon(driveIcon(t.type), null) },
-                            modifier = Modifier.clickable { open = false; viewModel.sendLikedToDrive(t, move) }
-                        )
-                    }
+fun SendLikedDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
+    val drives = viewModel.drives.collectAsState().value
+    val targets = drives.filter { it.type != DriveType.MOBILEDIGGER || it.writeShare.isNotBlank() }
+    var move by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { onDismiss() },
+        title = { Text("Send Liked to…") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = move, onCheckedChange = { move = it }); Spacer(Modifier.width(10.dp))
+                    Text(if (move) "Move: each track is removed from the phone once it's safely there" else "Copy: the tracks stay on the phone too",
+                        style = MaterialTheme.typography.bodySmall)
                 }
-            },
-            confirmButton = {}, dismissButton = { TextButton(onClick = { open = false }) { Text("Cancel") } }
-        )
-    }
+                Spacer(Modifier.height(8.dp))
+                if (targets.isEmpty()) Text("No drive yet. To send to a Mac: turn on File Sharing on the Mac, then Drives → “Add a network drive”.")
+                targets.forEach { t ->
+                    ListItem(
+                        headlineContent = { Text(t.name) },
+                        supportingContent = { Text("into a folder “Liked” at its top; tracks already there are skipped") },
+                        leadingContent = { Icon(driveIcon(t.type), null) },
+                        modifier = Modifier.clickable { onDismiss(); viewModel.sendLikedToDrive(t, move) }
+                    )
+                }
+            }
+        },
+        confirmButton = {}, dismissButton = { TextButton(onClick = { onDismiss() }) { Text("Cancel") } }
+    )
 }
 
 /** The phone's own storage: free / total, same look as the drive cards. */

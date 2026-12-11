@@ -361,6 +361,7 @@ fun MusicPlayerScreen(
     var isActionsVisible by remember { mutableStateOf(uiPrefs.getBoolean("actions_visible", true)) }
     var showThemeSelectionDialog by remember { mutableStateOf(false) }
     var showShareDialog by remember { mutableStateOf(false) }
+    var showSendLiked by remember { mutableStateOf(false) }
     var showDeleteDialogStep by remember { mutableStateOf(0) }
     var showSearchInput by remember { mutableStateOf(false) } // New state to control search input visibility
     val searchFocusRequester = remember { FocusRequester() }
@@ -1974,8 +1975,11 @@ fun MusicPlayerScreen(
                         val dest = viewModel.destinationFolder.value?.uri
                         if (dest == null || !openFolderInFiles(context, dest))
                             showInfoMessage("Couldn't open the folder: no file manager on this phone can show it.")
-                    }
+                    },
+                    onSendLiked = { showSendLiked = true },
+                    sendLikedBusy = com.example.mobiledigger.file.transfer.SendLiked.state.collectAsState().value?.finished == false
                 )
+                if (showSendLiked) com.example.mobiledigger.ui.screens.SendLikedDialog(viewModel) { showSendLiked = false }
             } else {
                 // When both not selected, show full-size buttons (kept below header)
             }

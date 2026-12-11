@@ -1178,6 +1178,11 @@ fun MusicPlayerScreen(
             }
         }
 
+        // Phone Liked → computer / drive ("Send Liked"): live progress with Stop
+        com.example.mobiledigger.ui.screens.SendLikedProgress(
+            viewModel, Modifier.padding(start = 4.dp, end = 4.dp, top = 6.dp)
+        )
+
         // Network drive → phone copy/move progress (Pause / Continue / Abort)
         com.example.mobiledigger.ui.screens.TransferBanner(
             onRescan = if (viewModel.preferences.getSourceRootUri() != null) ({ viewModel.rescanSourceFolder() }) else null

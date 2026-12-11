@@ -312,6 +312,87 @@ private fun DriveListPage(
     }
 }
 
+private fun etaText(secs: Long): String = when {
+    secs < 60 -> "under a minute left"
+    secs < 3600 -> "about ${(secs + 30) / 60} min left"
+    else -> "about ${secs / 3600} h ${(secs % 3600) / 60} min left"
+}
+
+/**
+ * Live progress of "Send Liked": files and GB done, speed, time left, the tracks being sent
+ * right now, and Stop. Shown in Drives and as a banner on the main screen.
+ */
+@Composable
+fun SendLikedProgress(viewModel: MusicViewModel, modifier: Modifier = Modifier) {
+    val m = viewModel.driveMove.collectAsState().value?.takeIf { it.label.contains(" Liked to ") } ?: return
+    val fmt = TransferManager::fmt
+    val accent = when {
+        m.finished && (m.failed > 0 || m.stopped) -> MaterialTheme.colorScheme.tertiary
+        m.finished -> Color(0xFF43A047)
+        else -> MaterialTheme.colorScheme.primary
+    }
+    Column(
+        modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(if (m.finished) Icons.Default.CheckCircle else Icons.Default.DriveFileMove, null, tint = accent, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                when {
+                    m.stopped -> "Stopped · ${m.label.substringAfter(" to ")}"
+                    m.finished -> "Done · ${m.label.substringAfter(" to ")}"
+                    else -> m.label
+                },
+                style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
+            )
+            if (m.canStop && !m.finished) TextButton(onClick = { viewModel.stopSendLiked() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Stop") }
+        }
+        if (m.total == 0 && !m.finished) {
+            Text("Listing tracks…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp).height(6.dp).clip(RoundedCornerShape(50)))
+            return@Column
+        }
+        val frac = if (m.bytesTotal > 0) (m.bytesDone.toFloat() / m.bytesTotal).coerceIn(0f, 1f) else if (m.total > 0) m.done.toFloat() / m.total else 0f
+        val anim by androidx.compose.animation.core.animateFloatAsState(frac, label = "sendLiked")
+        Spacer(Modifier.height(6.dp))
+        LinearProgressIndicator(
+            progress = { anim },
+            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50)),
+            color = accent, trackColor = accent.copy(alpha = 0.18f)
+        )
+        Spacer(Modifier.height(6.dp))
+        Row {
+            Text("${m.done} of ${m.total} tracks", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Text("${(frac * 100).toInt()}%", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+        }
+        val parts = buildList {
+            if (m.bytesTotal > 0) add("${fmt(m.bytesDone)} of ${fmt(m.bytesTotal)}")
+            if (!m.finished && m.speed > 0) {
+                add("${fmt(m.speed)}/s")
+                add(etaText((m.bytesTotal - m.bytesDone).coerceAtLeast(0) / m.speed))
+            }
+        }
+        if (parts.isNotEmpty()) Text(parts.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val extra = buildList {
+            if (m.skipped > 0) add("${m.skipped} already there")
+            if (m.failed > 0) add("${m.failed} failed")
+        }
+        if (extra.isNotEmpty()) Text(extra.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+            color = if (m.failed > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        if (!m.finished) m.current.take(3).forEach { name ->
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 3.dp)) {
+                Icon(Icons.Default.MusicNote, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(6.dp))
+                Text(name, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
 /** "Send Liked to a drive…": the phone's Liked folder to a computer on the Wi-Fi or a USB drive. */
 @Composable
 private fun SendLikedButton(viewModel: MusicViewModel, drives: List<NetworkDrive>) {
@@ -325,14 +406,8 @@ private fun SendLikedButton(viewModel: MusicViewModel, drives: List<NetworkDrive
         Icon(Icons.Default.DriveFileMove, null); Spacer(Modifier.width(8.dp))
         Text("Send Liked to a computer or drive…", maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
-    driveMove?.takeIf { it.label.contains(" Liked to ") }?.let { m ->
-        Text(if (m.finished) "${m.label}: done" else if (m.total == 0) "${m.label}: listing files…" else "${m.label}: ${m.done}/${m.total}",
-            style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp))
-        if (!m.finished) LinearProgressIndicator(
-            progress = { if (m.total == 0) 0f else m.done.toFloat() / m.total },
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
-        )
-    }
+    Spacer(Modifier.height(8.dp))
+    SendLikedProgress(viewModel)
     if (open) {
         val targets = drives.filter { it.type != DriveType.MOBILEDIGGER || it.writeShare.isNotBlank() }
         var move by remember { mutableStateOf(false) }

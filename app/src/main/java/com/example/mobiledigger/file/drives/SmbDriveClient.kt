@@ -16,6 +16,9 @@ import java.io.InputStream
 import java.util.EnumSet
 import java.util.concurrent.TimeUnit
 
+private const val WRITE_CHUNK = 1024 * 1024
+private const val WRITE_WINDOW = 8
+
 /**
  * SMB 2/3 via smbj. One connection + session per client, reopened if the server drops it.
  * Uses BouncyCastle's lightweight API (BCSecurityProvider): Android's built-in crypto has no MD4,
@@ -45,6 +48,8 @@ class SmbDriveClient(private val drive: NetworkDrive, private val root: String =
                 .withTimeout(20, TimeUnit.SECONDS)
                 .withSoTimeout(30, TimeUnit.SECONDS)
                 .withSocketFactory(TimeoutSocketFactory(6_000))
+                // Bigger SMB requests (capped by what the server allows) — far fewer round trips.
+                .withWriteBufferSize(WRITE_CHUNK)
                 .build()
             val c = SMBClient(config).also { client = it }
             val conn = c.connect(host, port).also { connection = it }
@@ -142,7 +147,31 @@ class SmbDriveClient(private val drive: NetworkDrive, private val root: String =
             SMB2CreateDisposition.FILE_OVERWRITE_IF,
             null
         )
-        f.use { file -> file.outputStream.use { out -> input.copyTo(out, 128 * 1024) } }
+        f.use { file ->
+            // Pipelined: keep several write requests in flight instead of waiting for each reply,
+            // so the copy runs at Wi-Fi speed rather than round-trip speed. One request is at most
+            // what both the server and the config allow (smbj sends one request per writeAsync).
+            val max = runCatching { connection?.negotiatedProtocol?.maxWriteSize ?: 0 }.getOrDefault(0)
+            val chunk = if (max > 0) minOf(max, WRITE_CHUNK) else 64 * 1024
+            val pending = ArrayDeque<Pair<java.util.concurrent.Future<Long>, Int>>()
+            fun awaitOldest() {
+                val (fut, n) = pending.removeFirst()
+                val wrote = fut.get(60, TimeUnit.SECONDS)
+                if (wrote != n.toLong()) throw java.io.IOException("Short write: $wrote of $n bytes")
+            }
+            var offset = 0L
+            while (true) {
+                val buf = ByteArray(chunk)
+                var n = 0
+                while (n < chunk) { val r = input.read(buf, n, chunk - n); if (r < 0) break; n += r }
+                if (n == 0) break
+                if (pending.size >= WRITE_WINDOW) awaitOldest()
+                pending.addLast(file.writeAsync(buf, offset, 0, n) to n)
+                offset += n
+                if (n < chunk) break
+            }
+            while (pending.isNotEmpty()) awaitOldest()
+        }
         Unit
     }
 

@@ -2263,7 +2263,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
     }
 
     /** Copy / move between drives (e.g. Diverse → Temporar on the same computer); null when idle. */
-    data class DriveMove(val label: String, val done: Int, val total: Int, val finished: Boolean = false)
+    data class DriveMove(
+        val label: String, val done: Int, val total: Int, val finished: Boolean = false,
+        /** Bytes of all files handled so far (skipped ones included) / of all files. */
+        val bytesDone: Long = 0, val bytesTotal: Long = 0,
+        /** Bytes per second actually sent in this run (0 = not known yet). */
+        val speed: Long = 0,
+        /** Files being sent right now. */
+        val current: List<String> = emptyList(),
+        val skipped: Int = 0, val failed: Int = 0,
+        val stopped: Boolean = false, val canStop: Boolean = false
+    )
+    private var sendLikedJob: kotlinx.coroutines.Job? = null
+    fun stopSendLiked() { sendLikedJob?.cancel() }
     private val _driveMove = MutableStateFlow<DriveMove?>(null)
     val driveMove: StateFlow<DriveMove?> = _driveMove.asStateFlow()
 
@@ -2339,14 +2351,35 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
     fun sendLikedToDrive(dst: com.example.mobiledigger.file.drives.NetworkDrive, move: Boolean) {
         if (_driveMove.value?.finished == false) { _errorMessage.value = "Another copy to a drive is still running"; return }
         val label = "${if (move) "Moving" else "Copying"} Liked to ${dst.name}"
-        viewModelScope.launch(Dispatchers.IO) {
+        sendLikedJob = viewModelScope.launch(Dispatchers.IO) {
             val liked = fileManager.likedFolderOrNull()
             if (liked == null || !liked.isDirectory) { _errorMessage.value = "There is no Liked folder on the phone yet"; return@launch }
-            val b = com.example.mobiledigger.file.drives.DriveClients.create(dst)
-            var failed = 0; var skipped = 0
-            val movedUris = mutableSetOf<android.net.Uri>()
+            // A few files at once, each on its own connection: one stream rarely fills the Wi-Fi.
+            val workers = if (dst.type.isNetwork) 3 else 1
+            val clients = List(workers) { com.example.mobiledigger.file.drives.DriveClients.create(dst) }
+            val failed = java.util.concurrent.atomic.AtomicInteger()
+            val skipped = java.util.concurrent.atomic.AtomicInteger()
+            val done = java.util.concurrent.atomic.AtomicInteger()
+            val bytesDone = java.util.concurrent.atomic.AtomicLong()   // handled, skipped included
+            val bytesSent = java.util.concurrent.atomic.AtomicLong()   // actually sent this run
+            val current = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val movedUris = java.util.Collections.synchronizedSet(mutableSetOf<android.net.Uri>())
+            var total = 0; var bytesTotal = 0L
+            val started = System.currentTimeMillis()
+            fun snapshot(finished: Boolean = false, stopped: Boolean = false): DriveMove {
+                val secs = (System.currentTimeMillis() - started) / 1000.0
+                return DriveMove(
+                    label, done.get(), total, finished,
+                    bytesDone.get(), bytesTotal,
+                    speed = if (secs >= 2) (bytesSent.get() / secs).toLong() else 0,
+                    current = synchronized(current) { current.toList() },
+                    skipped = skipped.get(), failed = failed.get(),
+                    stopped = stopped, canStop = !finished
+                )
+            }
+            val ticker = launch { while (true) { delay(700); _driveMove.value = snapshot() } }
             try {
-                _driveMove.value = DriveMove(label, 0, 0)
+                _driveMove.value = DriveMove(label, 0, 0, canStop = true)
                 val files = mutableListOf<Pair<String, androidx.documentfile.provider.DocumentFile>>()
                 fun walk(d: androidx.documentfile.provider.DocumentFile, rel: String, depth: Int) {
                     if (depth > 20) return
@@ -2357,41 +2390,76 @@ class MusicViewModel(application: Application) : AndroidViewModel(application), 
                     }
                 }
                 walk(liked, "", 0)
-                val listings = mutableMapOf<String, List<com.example.mobiledigger.file.drives.RemoteEntry>>()
-                fun there(parent: String) = listings.getOrPut(parent) { runCatching { b.list(parent) }.getOrDefault(emptyList()) }
-                files.forEachIndexed { i, (rel, f) ->
-                    _driveMove.value = DriveMove(label, i, files.size)
-                    val target = "Liked/$rel"
-                    val parent = target.substringBeforeLast('/')
-                    val name = target.substringAfterLast('/')
-                    val size = f.length()
-                    try {
-                        b.mkdirs(parent)
-                        if (there(parent).any { it.name == name && it.size == size }) skipped++
-                        else {
-                            getApplication<Application>().contentResolver.openInputStream(f.uri)!!.use { b.write(target, it, size) }
-                            listings.remove(parent)
-                            if (there(parent).none { it.name == name && it.size == size }) {
-                                failed++; runCatching { b.delete(target) }; listings.remove(parent); return@forEachIndexed
+                val sized = files.map { Triple(it.first, it.second, it.second.length()) }
+                total = sized.size; bytesTotal = sized.sumOf { it.third }
+                // Folders are made once, up front (so parallel workers don't race to create them)
+                val c0 = clients[0]
+                val parents = sized.map { "Liked/${it.first}".substringBeforeLast('/') }.distinct()
+                parents.forEach { runCatching { c0.mkdirs(it) } }
+                val listings = parents.associateWith { p -> runCatching { c0.list(p) }.getOrDefault(emptyList()) }
+                val queue = java.util.concurrent.ConcurrentLinkedQueue(sized)
+                kotlinx.coroutines.coroutineScope {
+                    clients.forEach { b ->
+                        launch(Dispatchers.IO) {
+                            while (isActive) {
+                                val (rel, f, size) = queue.poll() ?: break
+                                val target = "Liked/$rel"
+                                val parent = target.substringBeforeLast('/')
+                                val name = target.substringAfterLast('/')
+                                var sentThis = 0L
+                                try {
+                                    if (listings[parent].orEmpty().any { it.name == name && it.size == size }) skipped.incrementAndGet()
+                                    else {
+                                        current += name
+                                        val raw = getApplication<Application>().contentResolver.openInputStream(f.uri)!!
+                                        val counting = object : java.io.FilterInputStream(raw) {
+                                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                                if (!isActive) throw java.io.InterruptedIOException("Stopped")
+                                                val n = super.read(b, off, len)
+                                                if (n > 0) { sentThis += n; bytesSent.addAndGet(n.toLong()); bytesDone.addAndGet(n.toLong()) }
+                                                return n
+                                            }
+                                        }
+                                        counting.use { b.write(target, it, size) }
+                                        val ok = runCatching { b.list(parent) }.getOrDefault(emptyList()).any { it.name == name && it.size == size }
+                                        if (!ok) { failed.incrementAndGet(); runCatching { b.delete(target) }; continue }
+                                    }
+                                    if (move && f.delete()) movedUris += f.uri
+                                } catch (ex: Exception) {
+                                    if (isActive) {
+                                        failed.incrementAndGet()
+                                        CrashLogger.log("MusicViewModel", "Send Liked to drive failed: $rel", ex)
+                                    }
+                                } finally {
+                                    current -= name
+                                    bytesDone.addAndGet(size - sentThis)
+                                    done.incrementAndGet()
+                                }
                             }
                         }
-                        if (move && f.delete()) movedUris += f.uri
-                    } catch (ex: Exception) {
-                        failed++
-                        CrashLogger.log("MusicViewModel", "Send Liked to drive failed: $rel", ex)
                     }
                 }
+                ticker.cancel()
                 if (movedUris.isNotEmpty()) _likedFiles.value = _likedFiles.value.filterNot { it.uri in movedUris }
-                _driveMove.value = DriveMove(label, files.size, files.size, finished = true)
-                _errorMessage.value = "${if (move) "Moved" else "Copied"} ${files.size - failed - skipped} Liked files to ${dst.name}" +
-                    (if (skipped > 0) ", $skipped were already there" else "") +
-                    (if (failed > 0) ". $failed failed and stayed on the phone." else ".")
+                _driveMove.value = snapshot(finished = true)
+                _errorMessage.value = "${if (move) "Moved" else "Copied"} ${total - failed.get() - skipped.get()} Liked files to ${dst.name}" +
+                    (if (skipped.get() > 0) ", ${skipped.get()} were already there" else "") +
+                    (if (failed.get() > 0) ". ${failed.get()} failed and stayed on the phone." else ".")
+            } catch (ex: kotlinx.coroutines.CancellationException) {
+                ticker.cancel()
+                if (movedUris.isNotEmpty()) _likedFiles.value = _likedFiles.value.filterNot { it.uri in movedUris }
+                _driveMove.value = snapshot(finished = true, stopped = true)
+                _errorMessage.value = "Stopped. Send Liked again any time; files already there are skipped."
             } catch (ex: Exception) {
+                ticker.cancel()
                 _driveMove.value = DriveMove(label, 0, 0, finished = true)
                 _errorMessage.value = "Couldn't send Liked to ${dst.name}: ${ex.message}"
             } finally {
-                runCatching { b.close() }
-                delay(4000); if (_driveMove.value?.finished == true) _driveMove.value = null
+                ticker.cancel()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    clients.forEach { runCatching { it.close() } }
+                    delay(6000); if (_driveMove.value?.finished == true) _driveMove.value = null
+                }
             }
         }
     }
